@@ -523,6 +523,14 @@ static void header() {
     ImGui::PushFont(fH2);
     textCol(T().accent, "LoL Stats");
     ImGui::PopFont();
+    ImGui::SameLine(0, 8);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6);
+    muted("by");
+    ImGui::SameLine(0, 4);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6);
+    ImGui::PushFont(fBold);
+    ImGui::TextUnformatted("CandyCaneChaos");
+    ImGui::PopFont();
     ImGui::SameLine(0, 18);
 
     // status: dot + phase
@@ -1521,9 +1529,7 @@ void dashboardFrame() {
         ImGui::Spacing();
         masterySection();
         ImGui::Spacing();
-        textCol(T().accent, "Made by CandyCaneChaos");
-        ImGui::SameLine();
-        muted("  ·  LoL Stats %s  ·  This is an unofficial tool and is not endorsed by Riot Games.", version.c_str());
+        muted("LoL Stats %s  ·  This is an unofficial tool and is not endorsed by Riot Games.", version.c_str());
         ImGui::Spacing();
     }
     if (indent > 0) ImGui::Unindent(indent);
