@@ -43,4 +43,10 @@ Name: "{userstartup}\LoL Stats"; Filename: "{app}\LoLStats.exe"; Parameters: "--
 [Run]
 Filename: "{app}\LoLStats.exe"; Description: "Open LoL Stats now"; Flags: nowait postinstall skipifsilent
 
+[UninstallRun]
+; The uninstaller (unlike Setup) can't close running apps itself, and a running exe can't be deleted.
+; Ending the window also ends the engine and the overlay (the engine quits when the window goes away).
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM LoLStats.exe"; Flags: runhidden; RunOnceId: "StopWindow"
+Filename: "{sys}\taskkill.exe"; Parameters: "/F /IM lolstats-engine.exe"; Flags: runhidden; RunOnceId: "StopEngine"
+
 ; Settings in %APPDATA%\LoLStats are kept on uninstall, like most apps, so a reinstall remembers them.
