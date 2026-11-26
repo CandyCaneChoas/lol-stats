@@ -1,0 +1,203 @@
+# LoL Stats
+
+*Made by CandyCaneChaos*
+
+A desktop app that connects to your running League of Legends client and shows your
+account statistics in a dashboard, scouts the players in your champ select and game, and
+puts your live stats on top of the game:
+
+- **Live game scout**: during champ select (your team) and from the loading screen on
+  (both teams), each player's solo rank, season wins, last 10 games, KDA and how often
+  they've recently played their champion
+- Live status (in game, champion select, in queue, online) and your profile: Riot ID,
+  level, XP ring, honor level, champions owned, Blue Essence, RP
+- Ranked: Solo/Duo and Flex tier, LP, wins/losses, win-rate meter, season peak
+- Recent form: win rate, a win/loss strip of your last games, KDA / CS-per-minute /
+  damage-per-minute / gold-per-minute trends, vision and wards, current streak,
+  multikills, best killing spree
+- Match history with champion level, summoner spells, keystone rune, queue, role, duration,
+  KDA, CS, damage and gold per game. **Click a game** for the full breakdown: items,
+  augments (ARAM: Mayhem and Arena, for you and every other player in the game),
+  physical/magic/true damage split, kill participation and share of team damage,
+  gold/CS/damage per minute, CS at 10, wards and control wards, objective damage, team
+  objectives (towers, dragons, barons, heralds) and a 10-player scoreboard
+- Most-played champions, roles, queues and highlights (best KDA, most kills, most damage,
+  highest vision, longest game)
+- Champion mastery. **Click a champion** for its mastery details (level, points and
+  progress, marks, highest grade, milestone grades and requirements, last played), your
+  recent games on it, and the champion's title, roles, damage type, difficulty, playstyle,
+  bio and abilities
+- Dark/light theme toggle in the header; it remembers your choice and otherwise follows
+  the Windows light/dark setting
+
+The dashboard is animated (count-ups, staggered reveals, draw-in charts) and respects the
+system "reduce motion" setting. It refreshes itself every minute without re-animating.
+
+No login, password or API key is needed. The program talks to the League client that is
+already running and logged in on your PC, over the same local connection the client uses
+itself. Nothing is sent anywhere else (the one exception is the optional update check,
+which only asks GitHub whether a newer version exists).
+
+## How to use
+
+1. Run **`LoLStats-Setup-<version>.exe`**. It installs for your Windows account only (no
+   admin prompt), adds LoL Stats to the Start menu, and can add a desktop shortcut and
+   start LoL Stats with Windows. Uninstall from Windows Settings › Apps like any program.
+   (`LoLStats.exe` on its own still works too, without installing.)
+2. Open League of Legends and log in (you can sit at the home screen).
+3. Open LoL Stats. Closing the window keeps it running in the **system tray** (the icon
+   by the clock): left-click the icon to bring the dashboard back, right-click it for the
+   overlay switch and **Quit**. Opening LoL Stats again while it runs just brings the
+   window forward. The window remembers its size and position.
+
+It uses the Microsoft Edge WebView2 Runtime, which comes with Windows 11 and up-to-date
+Windows 10. If it is missing, LoL Stats says so and links the free installer.
+
+The dashboard refreshes itself every minute; the **Refresh** button updates it right away.
+The **Live game** section appears by itself at the top during champ select and games.
+For other players the client only reports ranked wins, not losses, so their ranked win
+rate can't be shown; their last 10 games are exact.
+
+The **gear** button opens **Settings**: background and motion effects, the overlay
+(turn on automatically when a game starts, position, size, Mayhem augments) and whether
+closing the window keeps LoL Stats in the tray. Settings are saved in
+`%APPDATA%\LoLStats\settings.json` and kept when you update or uninstall.
+
+In the dark theme, **Background** switches between Night, Ember, Spirit, Void, Frost,
+Crimson and Poro (dancing poros); your choice is remembered.
+
+**Motion** adds looping effects on top of the normal animations: **Pulse** (gold
+heartbeat glow), **Arcane** (light sweeps and twinkles), **Hype** (light racing around the
+borders, the win/loss strip dancing like an equalizer) and **Storm** (a lightning strike every
+7 seconds). **Calm** turns them off. Effects never flash more than twice a second, and they
+switch off when Windows' "reduce motion" setting is on.
+
+The **Overlay** button turns on a slim in-game HUD strip just under League's top-right score
+panel, with the numbers League's own HUD doesn't show: **CS/min, kill participation, KDA
+ratio and vision score**. In **ARAM: Mayhem** a second plate lists the three augments most
+often taken on your champion, counted from every player in your last 30 Mayhem games (or
+across all champions if your champion appeared fewer than 3 times). It updates every 2 seconds, is invisible between games, and clicks
+pass straight through it to the game. By default it turns itself on when a game starts and
+off when it ends; click **Overlay ✓** (or the tray menu) to switch it by hand. Set League
+to **Borderless** or **Windowed** in the game's video settings; a fullscreen game draws over
+every other window.
+
+When a new version is published, an **Update to x.y.z** button appears in the header and
+opens the download page. It checks the Releases page of
+[github.com/CandyCaneChoas/lol-stats](https://github.com/CandyCaneChoas/lol-stats) (set in
+`updateRepo` in `update.go`) at most every 6 hours.
+
+**Publishing a new version:** bump `appVersion` in `update.go`, run `build.ps1`, then on the
+repository's Releases page choose *Draft a new release*, tag it `v` plus the version (for
+example `v1.2.0`), and attach `dist\LoLStats-Setup-<version>.exe`.
+
+The .exe is not code-signed, so antivirus "machine learning" checks can be jumpy about it.
+Windows Defender flagged one test build of the overlay (`Trojan:Win32/Bearfoos.B!ml`, a
+false positive); the shipped version is built to avoid that and scans clean.
+
+To see another player, type their Riot ID (`Name#TAG`) in the search box and press Enter.
+You get their profile, ranked and match history (the same things their in-client profile
+shows; not their mastery, wallet or honor). Clear the box and press Enter to go back to
+yourself. Friends can use the same `LoLStats.exe` on their own PC with their own client.
+
+### Windows SmartScreen
+
+The .exe is not code-signed, so Windows may show "Windows protected your PC" the first
+time. Click **More info → Run anyway**.
+
+### "League of Legends client not found"
+
+The dashboard waits and keeps retrying until it can find the client. If it never
+connects:
+
+- Make sure the League **client** (not just the Riot launcher) is open and logged in.
+- If League is installed in an unusual folder, point the program at it:
+  create a shortcut to `LoLStats.exe` or run it from a command prompt with
+  `set LOL_DIR=D:\Path\To\Riot Games\League of Legends` first.
+- Advanced: you can set `LCU_PORT` and `LCU_TOKEN` directly (values from the
+  `lockfile` in the League install folder).
+
+## Building from source
+
+Requires [Go](https://go.dev/dl/) 1.21 or newer and, for the installer,
+[Inno Setup 6](https://jrsoftware.org/isinfo.php). From this folder, one command runs the
+tests and builds `LoLStats.exe` and `dist\LoLStats-Setup-<version>.exe`:
+
+```bash
+powershell -ExecutionPolicy Bypass -File build.ps1
+```
+
+The version number lives in `appVersion` in `update.go`; bump it before each release.
+Just the exe:
+
+```bash
+go build -ldflags="-s -w -H windowsgui" -o LoLStats.exe .
+```
+
+Cross-compiling from Linux/macOS:
+
+```bash
+GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -H windowsgui" -o LoLStats.exe .
+```
+
+The app icon (`LoLStats.ico`) is compiled in from `rsrc_windows_amd64.syso`, which
+`go build` picks up automatically; keep that file next to `main.go`.
+
+The dashboard page (`web/index.html`) is embedded in the executable, so the .exe is
+the only file you need to distribute.
+
+## Is this safe with Vanguard?
+
+Yes, by design. The program:
+
+- never opens the game process (`League of Legends.exe`) and never reads or writes any
+  process memory;
+- never injects code, loads drivers, hooks input, draws inside the game, or automates
+  anything (every request it reads data with is a read-only GET; it cannot accept queues,
+  change settings, or act on your behalf);
+- only talks to the League client's own local API on `127.0.0.1`, authenticated with the
+  client's own token — the same mechanism mainstream companion apps use — and, for the
+  overlay, to Riot's official Live Client Data API that the game itself serves on
+  `127.0.0.1:2999` during a match;
+- the overlay is an ordinary separate window kept on top of the game (see-through and
+  click-through, but never inside the game's own process), showing only your own live stats
+  (nothing about enemies, no timers or advice);
+- only reads your own account, plus other players' public profile (ranked and match
+  history) when you search for them or they're in your champ select or game — the same data
+  the client's profile page shows (and that tools like Porofessor show); nothing hidden
+  in-game: champ select shows only your own team, because the client hides the enemy team.
+- the Mayhem augment plate shows which augments players in your past games took. Riot
+  forbids in-game "decision aids"; whether augment pick rates count isn't spelled out, so
+  turn the plate off in Settings if you'd rather not take the chance.
+
+Riot's Vanguard enforcement that began on October 6, 2026 specifically targets third-party
+apps that access **game memory**; Riot states that change "does not result in bans by
+itself". Riot's third-party application policy lists "tracking your stats" as a legitimate
+use and objects to scripting/botting, exposing hidden information, and in-game decision
+aids — none of which this program does.
+
+Caveats worth knowing:
+
+- Riot describes the League Client API as "not officially supported", so a client patch can
+  break the dashboard (not your account). If a section goes blank, build without
+  `-H windowsgui` to get a console that logs which endpoint was skipped.
+- If you distribute this to other players, Riot's developer policy says products that
+  "serve players" must be registered on the Developer Portal.
+- Riot's January 2019 policy update said League Client API apps were not permitted for
+  players in Korea.
+
+Sources: Riot's [Game Memory Access Removed for Third Party Apps](https://support.riotgames.com/en-us/riot/performance/game-memory-access-removed-for-third-party-apps)
+(Sep 2026), [Riot Vanguard FAQ](https://support.riotgames.com/en-us/league-of-legends/performance/riot-vanguard-faq-league-of-legends),
+[Third Party Applications](https://support-leagueoflegends.riotgames.com/hc/en-us/articles/225266848-Third-Party-Applications),
+[League Client API developer docs](https://developer.riotgames.com/docs/lol#league-client-api),
+and the [2019 LCU policy update](https://www.riotgames.com/en/DevRel/changes-to-the-lcu-api-policy).
+
+## How it works
+
+The League client exposes a local HTTPS API (the "LCU" API) on a random port, protected
+by a token. `LoLStats.exe` finds the port and token from the running `LeagueClientUx.exe`
+process (or the `lockfile` in the install folder), queries the client for your summoner,
+ranked, mastery and match-history data, and shows it in its own window (a WebView2 page served
+from `127.0.0.1`, never reachable from other computers). Champion and profile icons are proxied from the client too.
+
+This is an unofficial tool and is not endorsed by Riot Games.
