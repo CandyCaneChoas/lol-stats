@@ -4,7 +4,9 @@
 
 A desktop app that connects to your running League of Legends client and shows your
 account statistics in a dashboard, scouts the players in your champ select and game, and
-puts your live stats on top of the game:
+puts your live stats on top of the game. The window is native code: C++ with
+[Dear ImGui](https://github.com/ocornut/imgui) on Direct3D 11, drawn every frame. A small Go
+engine does the talking to the League client:
 
 - **Live game scout**: during champ select (your team) and from the loading screen on
   (both teams), each player's solo rank, season wins, last 10 games, KDA and how often
@@ -27,11 +29,9 @@ puts your live stats on top of the game:
   progress, marks, highest grade, milestone grades and requirements, last played), your
   recent games on it, and the champion's title, roles, damage type, difficulty, playstyle,
   bio and abilities
-- Dark/light theme toggle in the header; it remembers your choice and otherwise follows
-  the Windows light/dark setting
 
 The dashboard is animated (count-ups, staggered reveals, draw-in charts) and respects the
-system "reduce motion" setting. It refreshes itself every minute without re-animating.
+Windows "Animation effects" setting. It refreshes itself every minute without re-animating.
 
 No login, password or API key is needed. The program talks to the League client that is
 already running and logged in on your PC, over the same local connection the client uses
@@ -43,34 +43,34 @@ which only asks GitHub whether a newer version exists).
 1. Run **`LoLStats-Setup-<version>.exe`**. It installs for your Windows account only (no
    admin prompt), adds LoL Stats to the Start menu, and can add a desktop shortcut and
    start LoL Stats with Windows. Uninstall from Windows Settings › Apps like any program.
-   (`LoLStats.exe` on its own still works too, without installing.)
+   (Without installing, keep `LoLStats.exe` and `lolstats-engine.exe` in the same folder.)
 2. Open League of Legends and log in (you can sit at the home screen).
 3. Open LoL Stats. Closing the window keeps it running in the **system tray** (the icon
    by the clock): left-click the icon to bring the dashboard back, right-click it for the
    overlay switch and **Quit**. Opening LoL Stats again while it runs just brings the
    window forward. The window remembers its size and position.
 
-It uses the Microsoft Edge WebView2 Runtime, which comes with Windows 11 and up-to-date
-Windows 10. If it is missing, LoL Stats says so and links the free installer.
+The in-game overlay uses the Microsoft Edge WebView2 Runtime, which comes with Windows 11 and
+up-to-date Windows 10. The dashboard window doesn't need it.
 
 The dashboard refreshes itself every minute; the **Refresh** button updates it right away.
 The **Live game** section appears by itself at the top during champ select and games.
 For other players the client only reports ranked wins, not losses, so their ranked win
 rate can't be shown; their last 10 games are exact.
 
-The **gear** button opens **Settings**: background and motion effects, the overlay
+The **Settings** button opens settings: background and motion effects, the overlay
 (turn on automatically when a game starts, position, size, Mayhem augments) and whether
 closing the window keeps LoL Stats in the tray. Settings are saved in
 `%APPDATA%\LoLStats\settings.json` and kept when you update or uninstall.
 
-In the dark theme, **Background** switches between Night, Ember, Spirit, Void, Frost,
-Crimson and Poro (dancing poros); your choice is remembered.
+**Background** switches between Night, Ember, Spirit, Void, Frost, Crimson and Poro (hopping
+poros); your choice is remembered (`%APPDATA%\LoLStats\ui.json`).
 
-**Motion** adds looping effects on top of the normal animations: **Pulse** (gold
-heartbeat glow), **Arcane** (light sweeps and twinkles), **Hype** (light racing around the
-borders, the win/loss strip dancing like an equalizer) and **Storm** (a lightning strike every
-7 seconds). **Calm** turns them off. Effects never flash more than twice a second, and they
-switch off when Windows' "reduce motion" setting is on.
+**Motion** adds looping effects on top of the normal animations: **Motes** (drifting
+sparks), **Pulse** (panel borders glowing like a slow heartbeat) and **Storm** (a lightning
+strike every 7 seconds). **Calm** turns them off. Storm flashes once per strike, well under
+the 3-per-second safety limit, and all effects switch off when Windows' "Animation effects"
+setting is off.
 
 The **Overlay** button turns on a slim in-game HUD strip just under League's top-right score
 panel, with the numbers League's own HUD doesn't show: **CS/min, kill participation, KDA
@@ -78,7 +78,7 @@ ratio and vision score**. In **ARAM: Mayhem** a second plate lists the three aug
 often taken on your champion, counted from every player in your last 30 Mayhem games (or
 across all champions if your champion appeared fewer than 3 times). It updates every 2 seconds, is invisible between games, and clicks
 pass straight through it to the game. By default it turns itself on when a game starts and
-off when it ends; click **Overlay ✓** (or the tray menu) to switch it by hand. Set League
+off when it ends; click **Overlay: On/Off** (or the tray menu) to switch it by hand. Set League
 to **Borderless** or **Windowed** in the game's video settings; a fullscreen game draws over
 every other window.
 
@@ -98,7 +98,8 @@ false positive); the shipped version is built to avoid that and scans clean.
 To see another player, type their Riot ID (`Name#TAG`) in the search box and press Enter.
 You get their profile, ranked and match history (the same things their in-client profile
 shows; not their mastery, wallet or honor). Clear the box and press Enter to go back to
-yourself. Friends can use the same `LoLStats.exe` on their own PC with their own client.
+yourself. Friends can use the same installer on their own PC with their own client. Names in scripts the window's font doesn't cover (Korean, Chinese, Japanese,
+emoji) show as `?`.
 
 ### Windows SmartScreen
 
@@ -119,32 +120,26 @@ connects:
 
 ## Building from source
 
-Requires [Go](https://go.dev/dl/) 1.21 or newer and, for the installer,
+Requires [Go](https://go.dev/dl/) 1.21 or newer, MinGW-w64 g++
+(`winget install BrechtSanders.WinLibs.POSIX.UCRT`) and, for the installer,
 [Inno Setup 6](https://jrsoftware.org/isinfo.php). From this folder, one command runs the
-tests and builds `LoLStats.exe` and `dist\LoLStats-Setup-<version>.exe`:
+tests and builds `build\LoLStats.exe`, `build\lolstats-engine.exe` and
+`dist\LoLStats-Setup-<version>.exe`:
 
 ```bash
 powershell -ExecutionPolicy Bypass -File build.ps1
 ```
 
 The version number lives in `appVersion` in `update.go`; bump it before each release.
-Just the exe:
 
-```bash
-go build -ldflags="-s -w -H windowsgui" -o LoLStats.exe .
-```
+What's where:
 
-Cross-compiling from Linux/macOS:
-
-```bash
-GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -H windowsgui" -o LoLStats.exe .
-```
-
-The app icon (`LoLStats.ico`) is compiled in from `rsrc_windows_amd64.syso`, which
-`go build` picks up automatically; keep that file next to `main.go`.
-
-The dashboard page (`web/index.html`) is embedded in the executable, so the .exe is
-the only file you need to distribute.
+- `ui/` is the window in C++: `main.cpp` (window, tray, starting the engine), `dashboard.cpp`
+  (everything you see), `core.cpp` (HTTP to the engine, background jobs, image loading).
+  `ui/third_party/` holds Dear ImGui, nlohmann/json and stb_image, unchanged.
+- The Go files are the engine (`lolstats-engine.exe --engine`): it finds the League client and
+  serves its data to the window on a private `127.0.0.1` port, and it runs the overlay
+  (`--overlay`, the one part still drawn with HTML: `web/overlay.html`).
 
 ## Is this safe with Vanguard?
 
@@ -195,9 +190,10 @@ and the [2019 LCU policy update](https://www.riotgames.com/en/DevRel/changes-to-
 ## How it works
 
 The League client exposes a local HTTPS API (the "LCU" API) on a random port, protected
-by a token. `LoLStats.exe` finds the port and token from the running `LeagueClientUx.exe`
+by a token. `lolstats-engine.exe` finds the port and token from the running `LeagueClientUx.exe`
 process (or the `lockfile` in the install folder), queries the client for your summoner,
-ranked, mastery and match-history data, and shows it in its own window (a WebView2 page served
-from `127.0.0.1`, never reachable from other computers). Champion and profile icons are proxied from the client too.
+ranked, mastery and match-history data, and hands it to the window over a local port on
+`127.0.0.1` (never reachable from other computers). Champion and profile icons are proxied from
+the client too; the window decodes and draws them with Direct3D.
 
 This is an unofficial tool and is not endorsed by Riot Games.

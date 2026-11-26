@@ -1,8 +1,7 @@
-// LoL Stats - a small desktop tool that connects to the locally running
-// League of Legends client (the "LCU" API) and shows your account statistics
-// in a dashboard in its own window.
+// LoL Stats engine - connects to the locally running League of Legends client (the "LCU" API)
+// and serves its data on 127.0.0.1 to the C++ window (ui/, LoLStats.exe), plus the in-game overlay.
 //
-// Build for Windows:  GOOS=windows GOARCH=amd64 go build -ldflags="-s -w -H windowsgui" -o LoLStats.exe .
+// Build for Windows:  go build -ldflags="-s -w -H windowsgui" -o lolstats-engine.exe .
 package main
 
 import (
@@ -30,7 +29,6 @@ import (
 	"time"
 	"unsafe"
 
-	"fyne.io/systray"
 	webview2 "github.com/jchv/go-webview2"
 )
 
@@ -423,34 +421,6 @@ func handleGame(w http.ResponseWriter, r *http.Request) {
 	w.Write(data)
 }
 
-// handleMaker serves the "Made by" credit icon: a path in MAKER_ICON, then a maker.png /
-// maker.jpg placed next to the executable (swappable without rebuilding), then one embedded
-// at build time. 404 lets the page fall back to the account's profile icon.
-func handleMaker(w http.ResponseWriter, r *http.Request) {
-	w.Header().Set("Cache-Control", "no-cache")
-	var candidates []string
-	if p := os.Getenv("MAKER_ICON"); p != "" {
-		candidates = append(candidates, p)
-	}
-	if exe, err := os.Executable(); err == nil {
-		for _, n := range []string{"maker.png", "maker.jpg", "maker.jpeg", "maker.webp", "maker.gif"} {
-			candidates = append(candidates, filepath.Join(filepath.Dir(exe), n))
-		}
-	}
-	for _, p := range candidates {
-		if st, err := os.Stat(p); err == nil && !st.IsDir() {
-			http.ServeFile(w, r, p)
-			return
-		}
-	}
-	if data, err := webFS.ReadFile("web/maker.png"); err == nil {
-		w.Header().Set("Content-Type", "image/png")
-		w.Write(data)
-		return
-	}
-	http.NotFound(w, r)
-}
-
 type cachedAsset struct {
 	ctype string
 	body  []byte
@@ -748,29 +718,20 @@ func hudStyle(hwnd unsafe.Pointer, s Settings) {
 }
 
 func main() {
-	overlay := len(os.Args) > 1 && os.Args[1] == "--overlay"
-	startHidden := len(os.Args) > 1 && os.Args[1] == "--tray" // started with Windows: wait in the tray
-	headless := os.Getenv("NO_BROWSER") != ""                 // for testing
-	if !overlay && !headless && !firstInstance() {
+	overlay := len(os.Args) > 1 && os.Args[1] == "--overlay" // the in-game HUD window (started by watchGames / the Overlay button)
+	engine := len(os.Args) > 1 && os.Args[1] == "--engine"   // data engine for the C++ window (LoLStats.exe)
+	headless := os.Getenv("NO_BROWSER") != ""                // for testing: just serve, log the URL
+	if !overlay && !engine && !headless {
+		messageBox("This is LoL Stats' background engine. Open LoLStats.exe instead.")
 		return
 	}
 
 	mux := http.NewServeMux()
-	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/" {
-			http.NotFound(w, r)
-			return
-		}
-		page, _ := webFS.ReadFile("web/index.html")
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(page)
-	})
 	mux.HandleFunc("/api/data", handleData)
 	mux.HandleFunc("/api/static", handleStatic)
 	mux.HandleFunc("/api/champion/", handleChampion)
 	mux.HandleFunc("/api/game/", handleGame)
 	mux.HandleFunc("/asset/", handleAsset)
-	mux.HandleFunc("/maker.png", handleMaker)
 	mux.HandleFunc("/api/live", handleLive)
 	mux.HandleFunc("/api/augstats", handleAugStats)
 	mux.HandleFunc("/api/overlay", handleOverlay)
@@ -789,45 +750,32 @@ func main() {
 		log.Fatal(err)
 	}
 	url := fmt.Sprintf("http://%s/", ln.Addr().String())
-	log.Printf("LoL Stats dashboard: %s", url)
+	log.Printf("LoL Stats engine: %s", url)
 
 	if headless {
 		log.Fatal(http.Serve(ln, mux))
 	}
 	go func() { log.Fatal(http.Serve(ln, mux)) }()
-
-	// The dashboard runs in its own window (WebView2, built into Windows).
-	set := loadSettings()
-	opts := webview2.WindowOptions{Title: "LoL Stats", Width: 1360, Height: 900, Center: true, IconId: 1} // icon group 1 in rsrc_windows_amd64.syso
-	if overlay {
-		opts = webview2.WindowOptions{Title: "LoL Stats Live", Width: hudW, Height: hudH, IconId: 1}
-		url += fmt.Sprintf("overlay?scale=%d&augs=%t", set.OverlayScale, set.OverlayAugments)
+	if engine {
+		// The C++ window reads the port from our first stdout line and holds our stdin open;
+		// when it closes (window quit or crashed) we quit too.
+		go watchGames()
+		fmt.Println(ln.Addr().(*net.TCPAddr).Port)
+		io.Copy(io.Discard, os.Stdin)
+		stopOverlay()
+		return
 	}
-	w := webview2.NewWithOptions(webview2.WebViewOptions{AutoFocus: !overlay, WindowOptions: opts})
+
+	// The overlay: a WebView2 window styled as a see-through, click-through HUD.
+	set := loadSettings()
+	w := webview2.NewWithOptions(webview2.WebViewOptions{WindowOptions: webview2.WindowOptions{Title: "LoL Stats Live", Width: hudW, Height: hudH, IconId: 1}})
 	if w == nil {
-		messageBox("LoL Stats needs the Microsoft Edge WebView2 Runtime.\n\nInstall it from https://go.microsoft.com/fwlink/p/?LinkId=2124703 and start LoL Stats again.")
-		os.Exit(1)
+		os.Exit(1) // no WebView2 runtime: no overlay
 	}
 	defer w.Destroy()
-	if overlay {
-		hudStyle(w.Window(), set)
-	} else {
-		h := uintptr(w.Window())
-		restoreWindowRect(h)
-		hookClose(h)
-		if startHidden {
-			pShowWindow.Call(h, 0) // SW_HIDE
-		}
-		runTray(func() { showWindow(h) }, func() { saveWindowRect(h); w.Dispatch(w.Terminate) })
-		go watchGames()
-	}
-	w.Navigate(url)
+	hudStyle(w.Window(), set)
+	w.Navigate(url + fmt.Sprintf("overlay?scale=%d&augs=%t", set.OverlayScale, set.OverlayAugments))
 	w.Run()
-	if !overlay {
-		// The HUD is click-through, so it can't be closed directly: it closes with the dashboard.
-		stopOverlay()
-		systray.Quit()
-	}
 }
 
 // messageBox shows an error dialog; the app has no console to print to.

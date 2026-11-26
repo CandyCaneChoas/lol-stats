@@ -22,7 +22,7 @@ UninstallDisplayName=LoL Stats
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern
-; Close a running LoL Stats (dashboard, tray and overlay) before replacing the exe on an update.
+; Close a running LoL Stats (window, engine and overlay) before replacing the exes on an update.
 CloseApplications=force
 RestartApplications=no
 
@@ -31,7 +31,8 @@ Name: "desktopicon"; Description: "Create a &desktop shortcut"; Flags: unchecked
 Name: "startup"; Description: "&Start LoL Stats when Windows starts (it waits in the tray)"; Flags: unchecked
 
 [Files]
-Source: "LoLStats.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "build\LoLStats.exe"; DestDir: "{app}"; Flags: ignoreversion
+Source: "build\lolstats-engine.exe"; DestDir: "{app}"; Flags: ignoreversion
 Source: "README.md"; DestDir: "{app}"; Flags: ignoreversion isreadme
 
 [Icons]

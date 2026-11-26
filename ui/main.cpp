@@ -1,0 +1,308 @@
+// LoL Stats - the desktop window (C++ / Dear ImGui / Direct3D 11).
+// Data comes from lolstats-engine.exe (Go), which talks to the League client; this file starts it,
+// owns the window, the tray icon and the render loop. dashboard.cpp draws what you see.
+#include <windows.h>
+#include <shellapi.h>
+#include <shlobj.h>
+#include <d3d11.h>
+#include <algorithm>
+#include <string>
+#include "imgui.h"
+#include "imgui_impl_dx11.h"
+#include "imgui_impl_win32.h"
+#include "core.h"
+#include "dashboard.h"
+
+extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+
+static ID3D11Device* dev;
+static ID3D11DeviceContext* ctx;
+static IDXGISwapChain* swap;
+static ID3D11RenderTargetView* rtv;
+static HWND hwnd;
+static NOTIFYICONDATAW tray{};
+static bool quitting = false;
+static HANDLE engineStdin; // closing it tells the engine to exit
+
+static const UINT WM_TRAY = WM_APP + 1, WM_SHOWME = WM_APP + 2;
+enum { MENU_SHOW = 1, MENU_OVERLAY, MENU_QUIT };
+
+// ---------- the Go engine ----------
+
+static bool startEngine() {
+    wchar_t exe[MAX_PATH];
+    GetModuleFileNameW(nullptr, exe, MAX_PATH);
+    std::wstring dir(exe);
+    dir = dir.substr(0, dir.find_last_of(L'\\') + 1);
+    std::wstring cmd = L"\"" + dir + L"lolstats-engine.exe\" --engine";
+
+    SECURITY_ATTRIBUTES sa{sizeof sa, nullptr, TRUE};
+    HANDLE outR, outW, inR, inW;
+    if (!CreatePipe(&outR, &outW, &sa, 0) || !CreatePipe(&inR, &inW, &sa, 0)) return false;
+    SetHandleInformation(outR, HANDLE_FLAG_INHERIT, 0); // our ends stay ours
+    SetHandleInformation(inW, HANDLE_FLAG_INHERIT, 0);
+    STARTUPINFOW si{sizeof si};
+    si.dwFlags = STARTF_USESTDHANDLES;
+    si.hStdInput = inR, si.hStdOutput = outW, si.hStdError = GetStdHandle(STD_ERROR_HANDLE);
+    PROCESS_INFORMATION pi{};
+    BOOL ok = CreateProcessW(nullptr, cmd.data(), nullptr, nullptr, TRUE, CREATE_NO_WINDOW, nullptr, dir.c_str(), &si, &pi);
+    CloseHandle(outW), CloseHandle(inR);
+    if (!ok) return false;
+    CloseHandle(pi.hThread), CloseHandle(pi.hProcess);
+    engineStdin = inW;
+
+    // Its first output line is the port it listens on.
+    std::string line;
+    char c;
+    DWORD n;
+    while (line.size() < 16 && ReadFile(outR, &c, 1, &n, nullptr) && n && c != '\n') line += c;
+    CloseHandle(outR);
+    g_port = atoi(line.c_str());
+    return g_port > 0;
+}
+
+// ---------- Direct3D ----------
+
+static void makeTarget() {
+    ID3D11Texture2D* back = nullptr;
+    swap->GetBuffer(0, IID_PPV_ARGS(&back));
+    dev->CreateRenderTargetView(back, nullptr, &rtv);
+    back->Release();
+}
+static bool initD3D() {
+    DXGI_SWAP_CHAIN_DESC sd{};
+    sd.BufferCount = 2;
+    sd.BufferDesc.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+    sd.BufferUsage = DXGI_USAGE_RENDER_TARGET_OUTPUT;
+    sd.OutputWindow = hwnd;
+    sd.SampleDesc.Count = 1;
+    sd.Windowed = TRUE;
+    sd.SwapEffect = DXGI_SWAP_EFFECT_DISCARD;
+    D3D_FEATURE_LEVEL fl;
+    const D3D_FEATURE_LEVEL want[] = {D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_10_0};
+    HRESULT hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_HARDWARE, nullptr, 0, want, 2, D3D11_SDK_VERSION, &sd, &swap, &dev, &fl, &ctx);
+    if (hr == DXGI_ERROR_UNSUPPORTED) // no usable GPU (remote desktop, old drivers): software rendering
+        hr = D3D11CreateDeviceAndSwapChain(nullptr, D3D_DRIVER_TYPE_WARP, nullptr, 0, want, 2, D3D11_SDK_VERSION, &sd, &swap, &dev, &fl, &ctx);
+    if (FAILED(hr)) return false;
+    makeTarget();
+    return true;
+}
+
+// ---------- test screenshots (LOLSTATS_SHOT=file.bmp): render hidden, save the frame, quit ----------
+
+static void saveShot(const char* file) {
+    ID3D11Texture2D* back = nullptr;
+    swap->GetBuffer(0, IID_PPV_ARGS(&back));
+    D3D11_TEXTURE2D_DESC d;
+    back->GetDesc(&d);
+    d.Usage = D3D11_USAGE_STAGING, d.BindFlags = 0, d.CPUAccessFlags = D3D11_CPU_ACCESS_READ, d.MiscFlags = 0;
+    ID3D11Texture2D* cpu = nullptr;
+    dev->CreateTexture2D(&d, nullptr, &cpu);
+    ctx->CopyResource(cpu, back);
+    D3D11_MAPPED_SUBRESOURCE m;
+    if (SUCCEEDED(ctx->Map(cpu, 0, D3D11_MAP_READ, 0, &m))) {
+        BITMAPFILEHEADER fh{0x4D42, (DWORD)(sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER) + d.Width * d.Height * 4), 0, 0, sizeof(BITMAPFILEHEADER) + sizeof(BITMAPINFOHEADER)};
+        BITMAPINFOHEADER ih{sizeof ih, (LONG)d.Width, -(LONG)d.Height, 1, 32, BI_RGB};
+        FILE* f = fopen(file, "wb");
+        fwrite(&fh, sizeof fh, 1, f), fwrite(&ih, sizeof ih, 1, f);
+        std::string row(d.Width * 4, 0);
+        for (UINT y = 0; y < d.Height; y++) {
+            const unsigned char* src = (const unsigned char*)m.pData + y * m.RowPitch;
+            for (UINT x = 0; x < d.Width; x++) row[x * 4] = src[x * 4 + 2], row[x * 4 + 1] = src[x * 4 + 1], row[x * 4 + 2] = src[x * 4], row[x * 4 + 3] = (char)255;
+            fwrite(row.data(), 1, row.size(), f);
+        }
+        fclose(f);
+        ctx->Unmap(cpu, 0);
+    }
+    cpu->Release(), back->Release();
+}
+
+// ---------- window position (%APPDATA%\LoLStats\window.txt: "x y w h") ----------
+
+static std::wstring windowFile() {
+    wchar_t* p = nullptr;
+    std::wstring out;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_RoamingAppData, 0, nullptr, &p))) out = std::wstring(p) + L"\\LoLStats\\window.txt";
+    CoTaskMemFree(p);
+    return out;
+}
+static void saveWindowRect() {
+    WINDOWPLACEMENT wp{sizeof wp};
+    if (!GetWindowPlacement(hwnd, &wp)) return;
+    RECT r = wp.rcNormalPosition; // the restored size, even while minimized or maximized
+    if (FILE* f = _wfopen(windowFile().c_str(), L"w")) {
+        fprintf(f, "%ld %ld %ld %ld", r.left, r.top, r.right - r.left, r.bottom - r.top);
+        fclose(f);
+    }
+}
+static void restoreWindowRect() { // unless that spot is no longer on any monitor
+    long x, y, w, h;
+    FILE* f = _wfopen(windowFile().c_str(), L"r");
+    if (!f) return;
+    int n = fscanf(f, "%ld %ld %ld %ld", &x, &y, &w, &h);
+    fclose(f);
+    RECT r{x, y, x + w, y + h};
+    if (n == 4 && w >= 760 && h >= 520 && MonitorFromRect(&r, MONITOR_DEFAULTTONULL))
+        SetWindowPos(hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+}
+
+// ---------- window + tray ----------
+
+static void showWindow() {
+    ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+    SetForegroundWindow(hwnd);
+}
+
+static void trayMenu() {
+    HMENU m = CreatePopupMenu();
+    AppendMenuW(m, MF_STRING, MENU_SHOW, L"Open LoL Stats");
+    AppendMenuW(m, MF_STRING | (dashboardOverlayOn() ? MF_CHECKED : 0), MENU_OVERLAY, L"In-game overlay");
+    AppendMenuW(m, MF_SEPARATOR, 0, nullptr);
+    AppendMenuW(m, MF_STRING, MENU_QUIT, L"Quit");
+    POINT pt;
+    GetCursorPos(&pt);
+    SetForegroundWindow(hwnd); // so the menu closes when you click elsewhere
+    int pick = TrackPopupMenu(m, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y, 0, hwnd, nullptr);
+    DestroyMenu(m);
+    if (pick == MENU_SHOW) showWindow();
+    if (pick == MENU_OVERLAY) dashboardToggleOverlay();
+    if (pick == MENU_QUIT) {
+        if (IsWindowVisible(hwnd)) saveWindowRect();
+        quitting = true, PostQuitMessage(0);
+    }
+}
+
+static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    if (ImGui_ImplWin32_WndProcHandler(h, msg, wp, lp)) return 1;
+    switch (msg) {
+    case WM_SIZE:
+        if (dev && wp != SIZE_MINIMIZED) {
+            if (rtv) rtv->Release(), rtv = nullptr;
+            swap->ResizeBuffers(0, LOWORD(lp), HIWORD(lp), DXGI_FORMAT_UNKNOWN, 0);
+            makeTarget();
+        }
+        return 0;
+    case WM_GETMINMAXINFO:
+        ((MINMAXINFO*)lp)->ptMinTrackSize = {760, 520};
+        return 0;
+    case WM_CLOSE:
+        if (IsWindowVisible(h)) saveWindowRect();
+        if (dashboardCloseToTray() && !quitting) {
+            ShowWindow(h, SW_HIDE);
+            return 0;
+        }
+        quitting = true;
+        PostQuitMessage(0);
+        return 0;
+    case WM_ENDSESSION: // Windows is shutting down / the installer is updating us
+        if (wp) {
+            if (IsWindowVisible(h)) saveWindowRect();
+            quitting = true, PostQuitMessage(0);
+        }
+        return 0;
+    case WM_SHOWME: // a second copy was started
+        showWindow();
+        return 0;
+    case WM_TRAY:
+        if (LOWORD(lp) == WM_LBUTTONUP) showWindow();
+        if (LOWORD(lp) == WM_RBUTTONUP) trayMenu();
+        return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
+    // One copy at a time: a second launch just brings the first window forward.
+    CreateMutexW(nullptr, FALSE, L"Local\\LoLStatsWindow");
+    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+        if (HWND other = FindWindowW(L"LoLStatsWnd", nullptr)) PostMessageW(other, WM_SHOWME, 0, 0);
+        return 0;
+    }
+    bool startHidden = wcsstr(args, L"--tray") != nullptr; // started with Windows: wait in the tray
+    const char* shot = getenv("LOLSTATS_SHOT");             // testing only
+
+    ImGui_ImplWin32_EnableDpiAwareness();
+    HICON icon = LoadIconW(inst, MAKEINTRESOURCEW(1));
+    WNDCLASSEXW wc{sizeof wc, CS_CLASSDC, wndProc, 0, 0, inst, icon, LoadCursor(nullptr, IDC_ARROW), nullptr, nullptr, L"LoLStatsWnd", icon};
+    RegisterClassExW(&wc);
+    float scale = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY));
+    int w = (int)(1360 * scale), h = (int)(900 * scale);
+    RECT wa;
+    SystemParametersInfoW(SPI_GETWORKAREA, 0, &wa, 0);
+    w = std::min<int>(w, wa.right - wa.left), h = std::min<int>(h, wa.bottom - wa.top);
+    hwnd = CreateWindowExW(0, wc.lpszClassName, L"LoL Stats", WS_OVERLAPPEDWINDOW, wa.left + (wa.right - wa.left - w) / 2,
+                           wa.top + (wa.bottom - wa.top - h) / 2, w, h, nullptr, nullptr, inst, nullptr);
+    BOOL dark = TRUE; // dark title bar to match
+    using DwmSet = HRESULT(WINAPI*)(HWND, DWORD, LPCVOID, DWORD);
+    if (auto f = (DwmSet)GetProcAddress(LoadLibraryW(L"dwmapi.dll"), "DwmSetWindowAttribute")) f(hwnd, 20, &dark, sizeof dark);
+    if (!shot) restoreWindowRect();
+    if (shot) SetWindowPos(hwnd, nullptr, 0, 0, atoi(getenv("LOLSTATS_SHOT_W")), atoi(getenv("LOLSTATS_SHOT_H")), SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE);
+
+    if (!initD3D()) {
+        MessageBoxW(nullptr, L"LoL Stats couldn't start Direct3D 11 on this PC.", L"LoL Stats", MB_ICONERROR);
+        return 1;
+    }
+    if (!startEngine()) {
+        MessageBoxW(nullptr, L"LoL Stats couldn't start lolstats-engine.exe.\n\nReinstall LoL Stats, or keep lolstats-engine.exe next to LoLStats.exe.",
+                    L"LoL Stats", MB_ICONERROR);
+        return 1;
+    }
+
+    tray.cbSize = sizeof tray;
+    tray.hWnd = hwnd;
+    tray.uID = 1;
+    tray.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+    tray.uCallbackMessage = WM_TRAY;
+    tray.hIcon = icon;
+    wcscpy_s(tray.szTip, L"LoL Stats");
+    if (!shot) Shell_NotifyIconW(NIM_ADD, &tray);
+
+    IMGUI_CHECKVERSION();
+    ImGui::CreateContext();
+    ImGui::GetIO().IniFilename = nullptr; // nothing of ImGui's own to remember
+    ImGui_ImplWin32_Init(hwnd);
+    ImGui_ImplDX11_Init(dev, ctx);
+    imagesInit(dev);
+    dashboardInit();
+
+    ShowWindow(hwnd, startHidden || shot ? SW_HIDE : SW_SHOWDEFAULT);
+    ULONGLONG shotAt = shot ? GetTickCount64() + 1000 * atoi(getenv("LOLSTATS_SHOT_SECONDS")) : 0;
+    UpdateWindow(hwnd);
+
+    MSG m;
+    while (!quitting) {
+        while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
+            TranslateMessage(&m);
+            DispatchMessageW(&m);
+            if (m.message == WM_QUIT) quitting = true;
+        }
+        if (quitting) break;
+        if (!shot && (!IsWindowVisible(hwnd) || IsIconic(hwnd))) { // hidden in the tray: barely wake up
+            MsgWaitForMultipleObjects(0, nullptr, FALSE, 250, QS_ALLINPUT);
+            continue;
+        }
+        imagesUpload();
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::NewFrame();
+        dashboardFrame();
+        ImGui::Render();
+        const float clear[4] = {0, 0, 0, 1};
+        ctx->OMSetRenderTargets(1, &rtv, nullptr);
+        ctx->ClearRenderTargetView(rtv, clear);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        if (shot && GetTickCount64() >= shotAt) {
+            saveShot(shot);
+            break;
+        }
+        if (shot) Sleep(16);
+        else swap->Present(1, 0); // vsync
+    }
+
+    Shell_NotifyIconW(NIM_DELETE, &tray);
+    CloseHandle(engineStdin); // the engine sees its stdin close and exits (closing the overlay too)
+    ImGui_ImplDX11_Shutdown();
+    ImGui_ImplWin32_Shutdown();
+    ImGui::DestroyContext();
+    return 0;
+}

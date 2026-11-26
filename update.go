@@ -13,7 +13,7 @@ import (
 	"time"
 )
 
-const appVersion = "1.1.0"
+const appVersion = "1.2.0"
 
 // updateRepo is the GitHub "owner/name" whose Releases page publishes new versions (tags like v1.2.0).
 // Empty = no update check: LoL Stats then never contacts the internet.
