@@ -1,6 +1,11 @@
 package main
 
-import "testing"
+import (
+	"encoding/json"
+	"fmt"
+	"strings"
+	"testing"
+)
 
 func TestNewerVersion(t *testing.T) {
 	for _, c := range []struct {
@@ -36,5 +41,41 @@ func TestBuildAugStats(t *testing.T) {
 	}
 	if _, ok := s.Champs[""]; ok {
 		t.Fatal("unknown champion names must be dropped")
+	}
+}
+
+func TestRecordHistory(t *testing.T) {
+	t.Setenv("AppData", t.TempDir()) // os.UserConfigDir on Windows
+	game := func(id, at int) string { return fmt.Sprintf(`{"gameId":%d,"gameCreation":%d}`, id, at) }
+	ranked := func(lp int) json.RawMessage {
+		return json.RawMessage(fmt.Sprintf(`{"queues":[{"queueType":"RANKED_SOLO_5x5","tier":"GOLD","division":"II","leaguePoints":%d,"wins":5,"losses":4}]}`, lp))
+	}
+	list := func(gs ...string) json.RawMessage {
+		return json.RawMessage(`{"games":{"games":[` + strings.Join(gs, ",") + `]}}`)
+	}
+	recordHistory("p1", list(game(1, 100), game(2, 200)), ranked(10))
+	out := recordHistory("p1", list(game(2, 200), game(3, 300)), ranked(10)) // overlapping list, same LP
+	var h struct {
+		Games []struct {
+			GameID int64 `json:"gameId"`
+		} `json:"games"`
+		LP []lpPoint `json:"lp"`
+	}
+	if err := json.Unmarshal(out, &h); err != nil {
+		t.Fatal(err)
+	}
+	if len(h.Games) != 3 || h.Games[0].GameID != 3 || h.Games[2].GameID != 1 {
+		t.Fatalf("games = %+v, want 3,2,1", h.Games)
+	}
+	if len(h.LP) != 1 {
+		t.Fatalf("unchanged LP recorded twice: %+v", h.LP)
+	}
+	out = recordHistory("p1", list(), ranked(30))
+	json.Unmarshal(out, &h)
+	if len(h.LP) != 2 || h.LP[1].LP != 30 {
+		t.Fatalf("LP change not recorded: %+v", h.LP)
+	}
+	if recordHistory("../evil", list(), ranked(1)) != nil {
+		t.Fatal("path-like puuid accepted")
 	}
 }

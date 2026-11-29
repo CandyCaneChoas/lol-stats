@@ -198,6 +198,11 @@ const json& obj(const json& j, const char* key) {
     const json& v = child(j, key);
     return v.is_object() ? v : empty;
 }
+const json& arr(const json& j, const char* key) {
+    static const json empty = json::array();
+    const json& v = child(j, key);
+    return v.is_array() ? v : empty;
+}
 bool truthy(const json& j, const char* key) {
     const json& v = child(j, key);
     return v.is_boolean() ? v.get<bool>() : v.is_number() ? v.get<double>() != 0 : v.is_string() ? v.get<std::string>() == "Win" : false;

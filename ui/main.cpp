@@ -7,11 +7,15 @@
 #include <d3d11.h>
 #include <algorithm>
 #include <string>
+#include <vector>
 #include "imgui.h"
 #include "imgui_impl_dx11.h"
 #include "imgui_impl_win32.h"
 #include "core.h"
 #include "dashboard.h"
+
+#define STB_IMAGE_WRITE_IMPLEMENTATION
+#include "stb_image_write.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
 
@@ -115,6 +119,114 @@ static void saveShot(const char* file) {
         ctx->Unmap(cpu, 0);
     }
     cpu->Release(), back->Release();
+}
+
+// ---------- services for the dashboard (core.h) ----------
+
+Capture g_capture;
+static bool showRequested = false;
+
+static std::wstring wide(const std::string& s) {
+    std::wstring w(MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), nullptr, 0), 0);
+    MultiByteToWideChar(CP_UTF8, 0, s.data(), (int)s.size(), w.data(), (int)w.size());
+    return w;
+}
+static std::string narrow(const std::wstring& w) {
+    std::string s(WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), nullptr, 0, nullptr, nullptr), 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.data(), (int)w.size(), s.data(), (int)s.size(), nullptr, nullptr);
+    return s;
+}
+
+void trayNotify(const std::string& title, const std::string& text) {
+    NOTIFYICONDATAW n = tray;
+    n.uFlags = NIF_INFO;
+    n.dwInfoFlags = NIIF_USER | NIIF_LARGE_ICON;
+    n.hBalloonIcon = tray.hIcon;
+    wcsncpy_s(n.szInfoTitle, wide(title).c_str(), _TRUNCATE);
+    wcsncpy_s(n.szInfo, wide(text).c_str(), _TRUNCATE);
+    Shell_NotifyIconW(NIM_MODIFY, &n);
+}
+
+bool leagueInFront() {
+    DWORD pid = 0;
+    GetWindowThreadProcessId(GetForegroundWindow(), &pid);
+    HANDLE p = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, FALSE, pid);
+    if (!p) return false;
+    wchar_t path[MAX_PATH];
+    DWORD n = MAX_PATH;
+    bool league = false;
+    if (QueryFullProcessImageNameW(p, 0, path, &n)) {
+        std::wstring exe(path);
+        exe = exe.substr(exe.find_last_of(L'\\') + 1);
+        league = _wcsicmp(exe.c_str(), L"LeagueClientUx.exe") == 0 || _wcsicmp(exe.c_str(), L"League of Legends.exe") == 0;
+    }
+    CloseHandle(p);
+    return league;
+}
+
+void requestShowWindow() { showRequested = true; }
+
+// Copies g_capture's rectangle out of the frame just drawn: PNG in Pictures\LoL Stats + the clipboard.
+static void doCapture() {
+    g_capture.pending = false, g_capture.done = true, g_capture.ok = false;
+    ID3D11Texture2D* back = nullptr;
+    swap->GetBuffer(0, IID_PPV_ARGS(&back));
+    D3D11_TEXTURE2D_DESC d;
+    back->GetDesc(&d);
+    int x0 = std::max(0, (int)g_capture.x0), y0 = std::max(0, (int)g_capture.y0);
+    int x1 = std::min((int)d.Width, (int)g_capture.x1), y1 = std::min((int)d.Height, (int)g_capture.y1), w = x1 - x0, h = y1 - y0;
+    if (w <= 0 || h <= 0) { back->Release(); g_capture.result = "Nothing to save"; return; }
+    d.Usage = D3D11_USAGE_STAGING, d.BindFlags = 0, d.CPUAccessFlags = D3D11_CPU_ACCESS_READ, d.MiscFlags = 0;
+    ID3D11Texture2D* cpu = nullptr;
+    dev->CreateTexture2D(&d, nullptr, &cpu);
+    ctx->CopyResource(cpu, back);
+    back->Release();
+    D3D11_MAPPED_SUBRESOURCE m;
+    std::vector<unsigned char> rgba((size_t)w * h * 4);
+    if (FAILED(ctx->Map(cpu, 0, D3D11_MAP_READ, 0, &m))) { cpu->Release(); g_capture.result = "Couldn't read the image"; return; }
+    for (int y = 0; y < h; y++) {
+        memcpy(&rgba[(size_t)y * w * 4], (const unsigned char*)m.pData + (size_t)(y0 + y) * m.RowPitch + x0 * 4, (size_t)w * 4);
+        for (int x = 0; x < w; x++) rgba[((size_t)y * w + x) * 4 + 3] = 255;
+    }
+    ctx->Unmap(cpu, 0);
+    cpu->Release();
+
+    // PNG file
+    wchar_t* pics = nullptr;
+    std::wstring dir;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Pictures, 0, nullptr, &pics))) dir = std::wstring(pics) + L"\\LoL Stats";
+    CoTaskMemFree(pics);
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::wstring file = dir + L"\\" + wide(g_capture.name) + L".png";
+    if (FILE* f = _wfopen(file.c_str(), L"wb")) {
+        stbi_write_png_to_func([](void* ctx, void* data, int size) { fwrite(data, 1, size, (FILE*)ctx); }, f, w, h, 4, rgba.data(), w * 4);
+        fclose(f);
+        g_capture.ok = true, g_capture.result = narrow(file);
+    } else {
+        g_capture.result = "Couldn't save to " + narrow(dir);
+    }
+
+    // clipboard (a bottom-up 32-bit DIB, which every app can paste)
+    size_t bytes = sizeof(BITMAPINFOHEADER) + (size_t)w * h * 4;
+    if (HGLOBAL g = GlobalAlloc(GMEM_MOVEABLE, bytes)) {
+        auto* bi = (BITMAPINFOHEADER*)GlobalLock(g);
+        *bi = BITMAPINFOHEADER{sizeof(BITMAPINFOHEADER), w, h, 1, 32, BI_RGB};
+        auto* px = (unsigned char*)(bi + 1);
+        for (int y = 0; y < h; y++)
+            for (int x = 0; x < w; x++) {
+                const unsigned char* s = &rgba[((size_t)(h - 1 - y) * w + x) * 4];
+                unsigned char* t = &px[((size_t)y * w + x) * 4];
+                t[0] = s[2], t[1] = s[1], t[2] = s[0], t[3] = 255;
+            }
+        GlobalUnlock(g);
+        if (OpenClipboard(hwnd)) {
+            EmptyClipboard();
+            if (!SetClipboardData(CF_DIB, g)) GlobalFree(g);
+            CloseClipboard();
+        } else {
+            GlobalFree(g);
+        }
+    }
 }
 
 // ---------- window position (%APPDATA%\LoLStats\window.txt: "x y w h") ----------
@@ -270,6 +382,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
     UpdateWindow(hwnd);
 
     MSG m;
+    try {
     while (!quitting) {
         while (PeekMessageW(&m, nullptr, 0, 0, PM_REMOVE)) {
             TranslateMessage(&m);
@@ -277,6 +390,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
             if (m.message == WM_QUIT) quitting = true;
         }
         if (quitting) break;
+        dashboardTick(); // timers and alerts run even while the window is hidden in the tray
+        if (showRequested) {
+            showRequested = false;
+            if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOWNOACTIVATE);
+        }
         if (!shot && (!IsWindowVisible(hwnd) || IsIconic(hwnd))) { // hidden in the tray: barely wake up
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 250, QS_ALLINPUT);
             continue;
@@ -291,12 +409,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
         ctx->OMSetRenderTargets(1, &rtv, nullptr);
         ctx->ClearRenderTargetView(rtv, clear);
         ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        if (g_capture.pending) doCapture();
         if (shot && GetTickCount64() >= shotAt) {
             saveShot(shot);
             break;
         }
         if (shot) Sleep(16);
         else swap->Present(1, 0); // vsync
+    }
+    } catch (const std::exception& e) { // never vanish silently: say what happened and keep a note of it
+        std::wstring wf = windowFile();
+        if (FILE* f = _wfopen((wf.substr(0, wf.find_last_of(L'\\') + 1) + L"error.log").c_str(), L"a")) {
+            fprintf(f, "%s\n", e.what());
+            fclose(f);
+        }
+        MessageBoxW(hwnd, (L"LoL Stats ran into a problem and has to close:\n\n" + wide(e.what()) + L"\n\nIt's saved in %APPDATA%\\LoLStats\\error.log.").c_str(),
+                    L"LoL Stats", MB_ICONERROR);
     }
 
     Shell_NotifyIconW(NIM_DELETE, &tray);

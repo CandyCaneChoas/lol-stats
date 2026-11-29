@@ -29,6 +29,19 @@ engine does the talking to the League client:
   progress, marks, highest grade, milestone grades and requirements, last played), your
   recent games on it, and the champion's title, roles, damage type, difficulty, playstyle,
   bio and abilities
+- **Season history**: the client only lists your last 20–50 games, so LoL Stats saves every
+  game it sees (`%APPDATA%\LoLStats\history\`). The Season section builds from that: your
+  Solo/Duo LP graph, champions this season (games, win rate, KDA, CS and damage per minute),
+  wins and losses by month, and win rate by role
+- **Report card** after every game: a grade from D to S+ comparing your KDA, CS, damage,
+  gold, vision and deaths with your own average on that champion, plus personal bests.
+  Any game's card is also in its details
+- **Friends**: who's online, in a lobby, in queue or in game (and on which champion).
+  Click a friend to see their stats
+- **Match found alert**: a Windows notification when a match pops while you're in another
+  window. It only tells you; accepting stays up to you
+- **Share card**: one click saves a picture of your rank, season numbers and top champions
+  to `Pictures\LoL Stats` and copies it, ready to paste into Discord
 
 The dashboard is animated (count-ups, staggered reveals, draw-in charts) and respects the
 Windows "Animation effects" setting. It refreshes itself every minute without re-animating.
@@ -59,8 +72,9 @@ For other players the client only reports ranked wins, not losses, so their rank
 rate can't be shown; their last 10 games are exact.
 
 The **Settings** button opens settings: background and motion effects, the overlay
-(turn on automatically when a game starts, position, size, Mayhem augments) and whether
-closing the window keeps LoL Stats in the tray. Settings are saved in
+(turn on automatically when a game starts, position, size, Mayhem augments), whether
+closing the window keeps LoL Stats in the tray, and notifications (match found alert,
+report card after each game, with a button to test the notification). Settings are saved in
 `%APPDATA%\LoLStats\settings.json` and kept when you update or uninstall.
 
 **Background** switches between Night, Ember, Spirit, Void, Frost, Crimson and Poro (hopping
@@ -157,7 +171,7 @@ Yes, by design. The program:
 - the overlay is an ordinary separate window kept on top of the game (see-through and
   click-through, but never inside the game's own process), showing only your own live stats
   (nothing about enemies, no timers or advice);
-- only reads your own account, plus other players' public profile (ranked and match
+- only reads your own account (including your friends list, as the client shows it), plus other players' public profile (ranked and match
   history) when you search for them or they're in your champ select or game — the same data
   the client's profile page shows (and that tools like Porofessor show); nothing hidden
   in-game: champ select shows only your own team, because the client hides the enemy team.

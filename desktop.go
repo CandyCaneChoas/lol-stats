@@ -18,11 +18,13 @@ import (
 // ---------- settings (%APPDATA%\LoLStats\settings.json) ----------
 
 type Settings struct {
-	AutoOverlay     bool     `json:"autoOverlay"`     // turn the overlay on when a game starts
-	CloseToTray     bool     `json:"closeToTray"`     // closing the window keeps LoL Stats running in the tray
-	OverlayPosition string   `json:"overlayPosition"` // see overlayPositions
-	OverlayScale    int      `json:"overlayScale"`    // percent: 100, 125 or 150
-	OverlayAugments bool     `json:"overlayAugments"` // show the Mayhem augment plate
+	AutoOverlay     bool   `json:"autoOverlay"`     // turn the overlay on when a game starts
+	CloseToTray     bool   `json:"closeToTray"`     // closing the window keeps LoL Stats running in the tray
+	OverlayPosition string `json:"overlayPosition"` // see overlayPositions
+	OverlayScale    int    `json:"overlayScale"`    // percent: 100, 125 or 150
+	OverlayAugments bool   `json:"overlayAugments"` // show the Mayhem augment plate
+	QueueAlert      bool   `json:"queueAlert"`      // sound + notification when a match is found
+	ReportCard      bool   `json:"reportCard"`      // show the report card after each game
 }
 
 var overlayPositions = map[string]bool{"top-right": true, "top-left": true, "middle-right": true, "middle-left": true}
@@ -49,7 +51,7 @@ var settingsMu sync.Mutex
 
 // loadSettings reads the file over the defaults; a missing or broken file just gives defaults.
 func loadSettings() Settings {
-	s := Settings{AutoOverlay: true, CloseToTray: true, OverlayPosition: "top-right", OverlayScale: 100, OverlayAugments: true}
+	s := Settings{AutoOverlay: true, CloseToTray: true, OverlayPosition: "top-right", OverlayScale: 100, OverlayAugments: true, QueueAlert: true, ReportCard: true}
 	if b, err := os.ReadFile(settingsPath()); err == nil {
 		json.Unmarshal(b, &s)
 	}

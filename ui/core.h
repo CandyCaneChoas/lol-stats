@@ -39,6 +39,7 @@ void imageBox(const std::string& path, float size, float rounding = 6, ImU32 tin
 double num(const json& j, const char* key, double def = 0);
 std::string str(const json& j, const char* key, const std::string& def = "");
 const json& obj(const json& j, const char* key); // child or an empty object
+const json& arr(const json& j, const char* key); // child or an empty array (the client sends null for empty lists)
 bool truthy(const json& j, const char* key);
 
 // ---------- small text helpers ----------
@@ -47,3 +48,18 @@ std::string compact(double v); // 12.3K
 std::string timeAgo(double ms);
 std::string capWord(const std::string& s);
 int pct(double a, double b);
+
+// ---------- provided by main.cpp (the window) ----------
+void trayNotify(const std::string& title, const std::string& text); // Windows notification from the tray icon
+bool leagueInFront();                                              // is the League client or game the active window?
+void requestShowWindow();                                          // bring the window up (e.g. a report card after a game)
+
+// Save part of the next rendered frame as a PNG (Pictures\LoL Stats) and copy it to the clipboard.
+struct Capture {
+    bool pending = false, done = false;
+    float x0 = 0, y0 = 0, x1 = 0, y1 = 0; // pixels in the window
+    std::string name;                     // file name without extension
+    std::string result;                   // saved path, or an error message
+    bool ok = false;
+};
+extern Capture g_capture;

@@ -280,6 +280,15 @@ func handleData(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"error": msg})
 		return
 	}
+	if r.URL.Query().Get("player") == "" { // your own account: save new games + LP, send the whole season
+		var me struct {
+			Puuid string `json:"puuid"`
+		}
+		json.Unmarshal(result["summoner"], &me)
+		if h := recordHistory(me.Puuid, result["matches"], result["ranked"]); h != nil {
+			result["history"] = h
+		}
+	}
 	json.NewEncoder(w).Encode(result)
 }
 
@@ -738,6 +747,8 @@ func main() {
 	mux.HandleFunc("/api/settings", handleSettings)
 	mux.HandleFunc("/api/scout", handleScout)
 	mux.HandleFunc("/api/update", handleUpdate)
+	mux.HandleFunc("/api/friends", handleFriends)
+	mux.HandleFunc("/api/phase", handlePhase)
 	mux.HandleFunc("/overlay", func(w http.ResponseWriter, r *http.Request) {
 		page, _ := webFS.ReadFile("web/overlay.html")
 		w.Header().Set("Content-Type", "text/html; charset=utf-8")
