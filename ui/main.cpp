@@ -18,6 +18,7 @@
 #include "stb_image_write.h"
 
 extern IMGUI_IMPL_API LRESULT ImGui_ImplWin32_WndProcHandler(HWND, UINT, WPARAM, LPARAM);
+int runOverlay(HINSTANCE inst, int port); // overlay.cpp
 
 static ID3D11Device* dev;
 static ID3D11DeviceContext* ctx;
@@ -324,6 +325,7 @@ static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
+    if (const wchar_t* o = wcsstr(args, L"--overlay")) return runOverlay(inst, _wtoi(o + 9)); // the in-game HUD (started by the engine)
     // One copy at a time: a second launch just brings the first window forward.
     CreateMutexW(nullptr, FALSE, L"Local\\LoLStatsWindow");
     if (GetLastError() == ERROR_ALREADY_EXISTS) {

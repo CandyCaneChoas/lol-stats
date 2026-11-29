@@ -42,6 +42,16 @@ engine does the talking to the League client:
   window. It only tells you; accepting stays up to you
 - **Share card**: one click saves a picture of your rank, season numbers and top champions
   to `Pictures\LoL Stats` and copies it, ready to paste into Discord
+- **Today's session**: games, wins and losses since 5 AM, time played and LP gained or lost
+  today, with an optional nudge to take a break after 3 losses in a row
+- **Goals**: pick a rank to reach, CS per minute, KDA or win rate and watch the progress bars;
+  each report card says how that game did against them
+- **Augments** (ARAM: Mayhem, Arena): your most-picked augments with your win rate on each,
+  the augment pairs that win the most for you, and your best augment on each champion
+- **Duo partners**: the players who were on your team most often this season and how you do
+  together (friends are marked). Click one to see their stats
+- **You vs them**: when you look up another player, a side-by-side comparison with your own
+  numbers
 
 The dashboard is animated (count-ups, staggered reveals, draw-in charts) and respects the
 Windows "Animation effects" setting. It refreshes itself every minute without re-animating.
@@ -63,8 +73,8 @@ which only asks GitHub whether a newer version exists).
    overlay switch and **Quit**. Opening LoL Stats again while it runs just brings the
    window forward. The window remembers its size and position.
 
-The in-game overlay uses the Microsoft Edge WebView2 Runtime, which comes with Windows 11 and
-up-to-date Windows 10. The dashboard window doesn't need it.
+Nothing else needs installing: the window and the overlay draw themselves with Direct3D, which
+every Windows 10 and 11 PC has.
 
 The dashboard refreshes itself every minute; the **Refresh** button updates it right away.
 The **Live game** section appears by itself at the top during champ select and games.
@@ -77,14 +87,15 @@ closing the window keeps LoL Stats in the tray, and notifications (match found a
 report card after each game, with a button to test the notification). Settings are saved in
 `%APPDATA%\LoLStats\settings.json` and kept when you update or uninstall.
 
-**Background** switches between Night, Ember, Spirit, Void, Frost, Crimson and Poro (hopping
-poros); your choice is remembered (`%APPDATA%\LoLStats\ui.json`).
+**Background** switches between Night, Ember, Spirit, Void, Frost, Crimson, Poro (hopping
+poros) and the light Daylight theme; your choice is remembered (`%APPDATA%\LoLStats\ui.json`).
 
 **Motion** adds looping effects on top of the normal animations: **Motes** (drifting
-sparks), **Pulse** (panel borders glowing like a slow heartbeat) and **Storm** (a lightning
-strike every 7 seconds). **Calm** turns them off. Storm flashes once per strike, well under
-the 3-per-second safety limit, and all effects switch off when Windows' "Animation effects"
-setting is off.
+sparks), **Pulse** (panel borders glowing like a slow heartbeat), **Storm** (a lightning
+strike every 7 seconds), **Arcane** (twinkling stars and soft light sweeping across panels) and
+**Hype** (a spark racing around each panel, the win/loss strip bouncing like an equalizer).
+**Calm** turns them off. Storm flashes once per strike, well under the 3-per-second safety
+limit, and all effects switch off when Windows' "Animation effects" setting is off.
 
 The **Overlay** button turns on a slim in-game HUD strip just under League's top-right score
 panel, with the numbers League's own HUD doesn't show: **CS/min, kill participation, KDA
@@ -112,8 +123,8 @@ false positive); the shipped version is built to avoid that and scans clean.
 To see another player, type their Riot ID (`Name#TAG`) in the search box and press Enter.
 You get their profile, ranked and match history (the same things their in-client profile
 shows; not their mastery, wallet or honor). Clear the box and press Enter to go back to
-yourself. Friends can use the same installer on their own PC with their own client. Names in scripts the window's font doesn't cover (Korean, Chinese, Japanese,
-emoji) show as `?`.
+yourself. Friends can use the same installer on their own PC with their own client. Names and status messages in any script show properly
+(Korean, Japanese, Chinese, emoji and more), using the fonts that come with Windows.
 
 ### Windows SmartScreen
 
@@ -151,9 +162,11 @@ What's where:
 - `ui/` is the window in C++: `main.cpp` (window, tray, starting the engine), `dashboard.cpp`
   (everything you see), `core.cpp` (HTTP to the engine, background jobs, image loading).
   `ui/third_party/` holds Dear ImGui, nlohmann/json and stb_image, unchanged.
+- `ui/overlay.cpp` is the in-game overlay (`LoLStats.exe --overlay <port>`, started by the
+  engine): drawn offscreen with Direct3D and shown through a see-through, click-through window.
 - The Go files are the engine (`lolstats-engine.exe --engine`): it finds the League client and
-  serves its data to the window on a private `127.0.0.1` port, and it runs the overlay
-  (`--overlay`, the one part still drawn with HTML: `web/overlay.html`).
+  serves its data to the window and overlay on a private `127.0.0.1` port. It uses only Go's
+  standard library.
 
 ## Is this safe with Vanguard?
 

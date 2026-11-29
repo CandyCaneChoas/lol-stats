@@ -29,6 +29,7 @@
 struct Theme {
     const char* name;
     ImVec4 top, bottom, accent, glow;
+    bool light = false;
 };
 static ImVec4 rgb(unsigned v, float a = 1) { return ImVec4(((v >> 16) & 255) / 255.f, ((v >> 8) & 255) / 255.f, (v & 255) / 255.f, a); }
 static const Theme THEMES[] = {
@@ -39,12 +40,16 @@ static const Theme THEMES[] = {
     {"Frost", rgb(0x0c1f33), rgb(0x040b14), rgb(0x9fdcff), rgb(0xe6f6ff)},
     {"Crimson", rgb(0x2a0710), rgb(0x0c0205), rgb(0xff5a6e), rgb(0xffb35a)},
     {"Poro", rgb(0x132a4a), rgb(0x07101f), rgb(0xffd27a), rgb(0xff8fb3)},
+    {"Daylight", rgb(0xf6f3ec), rgb(0xdde5ef), rgb(0x9a6b1f), rgb(0x2f7bd8), true},
 };
-static const char* MOTIONS[] = {"Calm", "Motes", "Pulse", "Storm"};
+static const char* MOTIONS[] = {"Calm", "Motes", "Pulse", "Storm", "Arcane", "Hype"};
+enum { M_CALM, M_MOTES, M_PULSE, M_STORM, M_ARCANE, M_HYPE };
 static int themeIdx = 0, motionIdx = 1;
 static const Theme& T() { return THEMES[themeIdx]; }
 
-static const ImVec4 TEXT = rgb(0xf0e6d2), MUTED = rgb(0xa09b8c), WIN = rgb(0x3e9cff), LOSS = rgb(0xe8505b), REMAKE = rgb(0x7f8893);
+static const ImVec4 WIN = rgb(0x3e9cff), LOSS = rgb(0xe8505b), REMAKE = rgb(0x7f8893);
+static ImVec4 TEXT = rgb(0xf0e6d2), MUTED = rgb(0xa09b8c), PANEL = rgb(0x0a0f1a); // follow the theme (applyLook)
+static ImVec4 P(float a) { return ImVec4(PANEL.x, PANEL.y, PANEL.z, a); }          // panel color at some opacity
 static ImU32 U(ImVec4 c, float a = -1) { if (a >= 0) c.w = a; return ImGui::ColorConvertFloat4ToU32(c); }
 
 static ImFont *fBody, *fBold, *fH2, *fBig, *fHuge;
@@ -71,13 +76,18 @@ static std::wstring prefsPath() {
     CreateDirectoryW(out.c_str(), nullptr);
     return out + L"\\ui.json";
 }
+static json prefs = json::object(); // theme, motion, goals, tiltNudge
 static void loadPrefs() {
     std::ifstream f{std::filesystem::path(prefsPath())};
     json j = json::parse(f, nullptr, false);
-    themeIdx = std::clamp((int)num(j, "theme", 0), 0, (int)IM_ARRAYSIZE(THEMES) - 1);
-    motionIdx = std::clamp((int)num(j, "motion", 1), 0, (int)IM_ARRAYSIZE(MOTIONS) - 1);
+    if (j.is_object()) prefs = j;
+    themeIdx = std::clamp((int)num(prefs, "theme", 0), 0, (int)IM_ARRAYSIZE(THEMES) - 1);
+    motionIdx = std::clamp((int)num(prefs, "motion", 1), 0, (int)IM_ARRAYSIZE(MOTIONS) - 1);
 }
-static void savePrefs() { std::ofstream(std::filesystem::path(prefsPath())) << json{{"theme", themeIdx}, {"motion", motionIdx}}.dump(); }
+static void savePrefs() {
+    prefs["theme"] = themeIdx, prefs["motion"] = motionIdx;
+    std::ofstream(std::filesystem::path(prefsPath())) << prefs.dump();
+}
 
 static bool g_reduce = false; // Windows "Animation effects" off; read once per frame
 static bool reduceMotion() { return g_reduce; }
@@ -118,6 +128,9 @@ static std::shared_ptr<Pending> dataReq, staticReq, scoutReq, overlayReq, update
 static double nextLoad = 0, nextScout = 0, nextOverlay = 0, updatedAt = 0;
 static std::string errorMsg;                     // banner text
 static json scoutData, settings;
+static json myD;               // your own last data, kept while you look at someone else (compare)
+struct Row;
+static std::vector<Row> myReal;
 static bool overlayOn = false;
 static std::string updLatest, version;
 
@@ -263,6 +276,7 @@ static void poll() {
                 buildRows();
                 if (renderAt == 0) renderAt = t;
                 if (player.empty()) { // your own games: spot the one that just finished
+                    myD = D, myReal = real;
                     if (const char* v = getenv("LOLSTATS_SHOT_VIEW"); v && !strcmp(v, "postgame") && !knownInit && !rows.empty()) {
                         for (size_t i = 1; i < rows.size(); i++) knownGames.insert(rows[i].gameId); // testing: act as if the newest game just ended
                         knownInit = reportPending = true, reportUntil = t + 600;
@@ -387,9 +401,9 @@ static void tip(const std::string& title, const std::string& body = "") {
 static int panelCount = 0; // per frame, so the Pulse effect can ripple across panels
 static bool beginPanel(const char* id, float w, float h = 0, ImVec4 tint = ImVec4(0, 0, 0, 0)) {
     float border = 0.28f;
-    if (motionIdx == 2 && !reduceMotion()) border = 0.25f + 0.35f * (0.5f + 0.5f * sinf((float)now() * 2.4f - panelCount * 0.5f)); // slow heartbeat glow
+    if (motionIdx == M_PULSE && !reduceMotion()) border = 0.25f + 0.35f * (0.5f + 0.5f * sinf((float)now() * 2.4f - panelCount * 0.5f)); // slow heartbeat glow
     panelCount++;
-    ImVec4 bg = ImVec4(0.04f + tint.x * 0.12f, 0.06f + tint.y * 0.12f, 0.10f + tint.z * 0.12f, 0.78f);
+    ImVec4 bg = ImVec4(PANEL.x + tint.x * 0.12f, PANEL.y + tint.y * 0.12f, PANEL.z + tint.z * 0.12f, T().light ? 0.86f : 0.78f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
     ImGui::PushStyleColor(ImGuiCol_Border, U(T().accent, border));
     bool open = ImGui::BeginChild(id, ImVec2(w, h), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding | (h == 0 ? ImGuiChildFlags_AutoResizeY : 0),
@@ -397,6 +411,29 @@ static bool beginPanel(const char* id, float w, float h = 0, ImVec4 tint = ImVec
     return open;
 }
 static void endPanel() {
+    // Arcane: a soft band of light sweeping across. Hype: a spark racing around the border. (Slow, never flashing.)
+    if ((motionIdx == M_ARCANE || motionIdx == M_HYPE) && !reduceMotion()) {
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        ImVec2 a = ImGui::GetWindowPos(), sz = ImGui::GetWindowSize();
+        float t = (float)now(), i = (float)panelCount;
+        if (motionIdx == M_ARCANE) {
+            float x = a.x + (fmodf(t * 0.12f + i * 0.17f, 1.8f) - 0.4f) * sz.x, w = std::max(60.f, sz.x * 0.12f);
+            ImU32 c0 = U(ImVec4(1, 1, 1, 0)), c1 = U(ImVec4(1, 1, 1, T().light ? 0.18f : 0.07f));
+            dl->AddRectFilledMultiColor(ImVec2(x - w, a.y), ImVec2(x, a.y + sz.y), c0, c1, c1, c0);
+            dl->AddRectFilledMultiColor(ImVec2(x, a.y), ImVec2(x + w, a.y + sz.y), c1, c0, c0, c1);
+        } else {
+            float L = 2 * (sz.x + sz.y), head = fmodf(t * 260 + i * 137, L);
+            auto at = [&](float d) { // point d pixels along the border, clockwise from the top-left
+                d = fmodf(d + L, L);
+                if (d < sz.x) return ImVec2(a.x + d, a.y);
+                if ((d -= sz.x) < sz.y) return ImVec2(a.x + sz.x, a.y + d);
+                if ((d -= sz.y) < sz.x) return ImVec2(a.x + sz.x - d, a.y + sz.y);
+                return ImVec2(a.x, a.y + sz.y - (d - sz.x));
+            };
+            for (int k = 0; k < 24; k++) // a tail that fades out behind the spark
+                dl->AddLine(at(head - k * 5), at(head - k * 5 - 5), U(T().accent, 0.9f * (1 - k / 24.f)), 2.5f);
+        }
+    }
     ImGui::EndChild();
     ImGui::PopStyleColor(2);
 }
@@ -455,7 +492,7 @@ static void spinner(float r) {
     float a = (float)now() * 4;
     ImDrawList* dl = ImGui::GetWindowDrawList();
     dl->PathArcTo(ImVec2(p.x + r, p.y + r), r - 3, a, a + 4.2f, 32);
-    dl->PathStroke(U(T().accent), 0, 4);
+    dl->PathStroke(U(T().accent), 0, 4.f);
 }
 
 static void itemIcon(int id, float size, const char* fallback = "Empty") {
@@ -493,7 +530,7 @@ static void augIcon(int id, float size) {
     if (it != augs.end()) imageBox(it->second.icon, size, size / 2);
     else ImGui::Dummy(ImVec2(size, size));
     ImGui::GetWindowDrawList()->AddCircle(ImVec2(p.x + size / 2, p.y + size / 2), size / 2, U(ring), 0, 1.5f);
-    tip(it == augs.end() ? "Augment " + std::to_string(id) : it->second.name);
+    tip(it == augs.end() || it->second.name.empty() ? "Augment " + std::to_string(id) : it->second.name);
 }
 
 // ---------- background ----------
@@ -534,7 +571,17 @@ static void drawBackground() {
         }
     }
     if (calm) return;
-    if (motionIdx == 1 || themeIdx == 6) { // drifting motes
+    if (motionIdx == M_ARCANE) { // twinkling stars, each fading in and out over a few seconds
+        for (int i = 0; i < 48; i++) {
+            float a = 0.5f + 0.5f * sinf(t * (0.6f + hash(i, 11)) + i * 2.3f);
+            ImVec2 c(hash(i, 12) * sz.x, hash(i, 13) * sz.y);
+            float r = 1 + hash(i, 14) * 1.6f;
+            dl->AddCircleFilled(c, r, U(T().glow, a * 0.6f));
+            dl->AddLine(ImVec2(c.x - r * 3 * a, c.y), ImVec2(c.x + r * 3 * a, c.y), U(T().glow, a * 0.35f));
+            dl->AddLine(ImVec2(c.x, c.y - r * 3 * a), ImVec2(c.x, c.y + r * 3 * a), U(T().glow, a * 0.35f));
+        }
+    }
+    if (motionIdx == M_MOTES || themeIdx == 6) { // drifting motes
         for (int i = 0; i < 34; i++) {
             float speed = 14 + hash(i, 4) * 16, life = fmodf(t / speed + hash(i, 5), 1.f);
             float x = hash(i, 6) * sz.x + sinf(t * 0.3f + i) * 40, y = sz.y * (1.1f - life * 1.2f);
@@ -543,7 +590,7 @@ static void drawBackground() {
             dl->AddCircleFilled(ImVec2(x, y), 1.5f + hash(i, 7) * 2.2f, U(c, a));
         }
     }
-    if (motionIdx == 3) { // Storm: one strike every 7 seconds (a single flash, well under the 3-per-second limit)
+    if (motionIdx == M_STORM) { // Storm: one strike every 7 seconds (a single flash, well under the 3-per-second limit)
         float ph = fmodf(t, 7.f);
         if (ph < 0.45f) {
             float a = (1 - ph / 0.45f);
@@ -676,8 +723,8 @@ static void profileSection() {
         ImVec2 a = ImGui::GetWindowPos(), b(a.x + ImGui::GetWindowWidth(), a.y + ImGui::GetWindowHeight());
         float w = ImGui::GetWindowWidth();
         artFill(dl, champArt(artChamp, "uncenteredSplashPath"), ImVec2(a.x + w * 0.45f, a.y), b, 0.45f * intro(0.2f), 10);
-        dl->AddRectFilledMultiColor(ImVec2(a.x + w * 0.45f, a.y), b, U(ImVec4(0.04f, 0.06f, 0.1f, 1)), U(ImVec4(0.04f, 0.06f, 0.1f, 0)),
-                                    U(ImVec4(0.04f, 0.06f, 0.1f, 0)), U(ImVec4(0.04f, 0.06f, 0.1f, 1)));
+        dl->AddRectFilledMultiColor(ImVec2(a.x + w * 0.45f, a.y), b, U(P(1)), U(P(0)),
+                                    U(P(0)), U(P(1)));
 
         // avatar with an XP ring
         ImVec2 c = ImGui::GetCursorScreenPos();
@@ -689,7 +736,7 @@ static void profileSection() {
         float frac = xpTotal ? (float)(xpSince / xpTotal) * intro(0.3f, 1.4f) : 0;
         if (frac > 0) {
             dl->PathArcTo(mid, R - 4, -3.14159265f / 2, -3.14159265f / 2 + frac * 2 * 3.14159265f, 64);
-            dl->PathStroke(U(T().accent), 0, 5);
+            dl->PathStroke(U(T().accent), 0, 5.f);
         }
         std::string lv = std::to_string(level);
         ImVec2 ts = ImGui::CalcTextSize(lv.c_str());
@@ -737,9 +784,9 @@ static void profileSection() {
         float y = ImGui::GetWindowHeight() - 66;
         for (size_t i = 0; i < chips.size(); i++) {
             ImVec2 q(a.x + x + i * (cw + 8), a.y + y);
-            dl->AddRectFilled(q, ImVec2(q.x + cw, q.y + 52), IM_COL32(0, 0, 0, 110), 8);
+            dl->AddRectFilled(q, ImVec2(q.x + cw, q.y + 52), U(P(0.55f)), 8);
             dl->AddRect(q, ImVec2(q.x + cw, q.y + 52), U(T().accent, 0.35f), 8);
-            dl->AddText(fBold, fBold->FontSize * 1.15f, ImVec2(q.x + 10, q.y + 6), U(TEXT), chips[i].second.c_str());
+            dl->AddText(fBold, fBold->LegacySize * 1.15f, ImVec2(q.x + 10, q.y + 6), U(TEXT), chips[i].second.c_str());
             dl->AddText(ImVec2(q.x + 10, q.y + 30), U(MUTED), chips[i].first.c_str());
         }
     }
@@ -775,8 +822,8 @@ static void rankedSection() {
             dl->AddConvexPolyFilled(dia, 4, U(tc, 0.22f));
             dl->AddPolyline(dia, 4, U(tc), ImDrawFlags_Closed, 2.5f);
             std::string ini = ranked ? tier.substr(0, 1) : "-";
-            ImVec2 ts = fBig->CalcTextSizeA(fBig->FontSize, FLT_MAX, 0, ini.c_str());
-            dl->AddText(fBig, fBig->FontSize, ImVec2(m.x - ts.x / 2, m.y - ts.y / 2), U(tc), ini.c_str());
+            ImVec2 ts = fBig->CalcTextSizeA(fBig->LegacySize, FLT_MAX, 0, ini.c_str());
+            dl->AddText(fBig, fBig->LegacySize, ImVec2(m.x - ts.x / 2, m.y - ts.y / 2), U(tc), ini.c_str());
             ImGui::Dummy(ImVec2(R * 2 + 14, R * 2 + 8));
             ImGui::SameLine();
             ImGui::BeginGroup();
@@ -831,6 +878,7 @@ static void formSection() {
             ImVec2 p = ImGui::GetCursorScreenPos();
             ImGui::InvisibleButton(("s" + std::to_string(i)).c_str(), ImVec2(bw, 30));
             float h = 30 * pop;
+            if (motionIdx == M_HYPE && !reduceMotion()) h *= 0.72f + 0.28f * (0.5f + 0.5f * sinf((float)now() * 4 + i * 0.7f));
             ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, p.y + 30 - h), ImVec2(p.x + bw, p.y + 30), U(r.remake ? REMAKE : r.win ? WIN : LOSS), 3);
             tip(std::string(r.remake ? "Remake" : r.win ? "Victory" : "Defeat") + "  ·  " + champName(r.champ),
                 std::to_string(r.k) + "/" + std::to_string(r.de) + "/" + std::to_string(r.a) + "  ·  " + r.queue + "  ·  " + r.when);
@@ -1008,7 +1056,7 @@ static void matchDetail(const Row& r) {
             ImGui::SameLine();
             auto it = augs.find(a[k]);
             ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6);
-            textCol(it == augs.end() ? TEXT : rarityColor(it->second.rarity), it == augs.end() ? "Augment " + std::to_string(a[k]) : it->second.name);
+            textCol(it == augs.end() ? TEXT : rarityColor(it->second.rarity), it == augs.end() || it->second.name.empty() ? "Augment " + std::to_string(a[k]) : it->second.name);
         }
     }
     ImGui::Spacing();
@@ -1093,7 +1141,7 @@ static void matchHistory(float w) {
             ImVec2 b(o.x + rw, o.y + rh);
             dl->AddRectFilled(o, b, U(rc, (hov ? 0.20f : 0.11f) * slide), 8);
             artFill(dl, champArt(r.champ, "tilePath"), ImVec2(o.x + rw * 0.55f, o.y), b, 0.22f * slide, 8, 1);
-            dl->AddRectFilledMultiColor(ImVec2(o.x + rw * 0.55f, o.y), b, U(ImVec4(0.04f, 0.06f, 0.1f, 0.9f)), U(ImVec4(0.04f, 0.06f, 0.1f, 0)), U(ImVec4(0.04f, 0.06f, 0.1f, 0)), U(ImVec4(0.04f, 0.06f, 0.1f, 0.9f)));
+            dl->AddRectFilledMultiColor(ImVec2(o.x + rw * 0.55f, o.y), b, U(P(0.9f)), U(P(0)), U(P(0)), U(P(0.9f)));
             dl->AddRectFilled(o, ImVec2(o.x + 4, b.y), U(rc, slide), 8, ImDrawFlags_RoundCornersLeft);
             float x = o.x + 14, cy = o.y + rh / 2;
             if (ImTextureID id = image(champIcon(r.champ))) dl->AddImageRounded(id, ImVec2(x, cy - 21), ImVec2(x + 42, cy + 21), ImVec2(0, 0), ImVec2(1, 1), U(ImVec4(1, 1, 1, slide)), 8);
@@ -1112,18 +1160,18 @@ static void matchHistory(float w) {
             smallIcon(spells, (int)num(r.p, "spell2Id"), ImVec2(x, cy + 1));
             smallIcon(perks, (int)num(r.st, "perk0"), ImVec2(x + 22, cy - 10));
             x += 54;
-            dl->AddText(fBold, fBold->FontSize, ImVec2(x, cy - 20), U(TEXT), champName(r.champ).c_str());
+            dl->AddText(fBold, fBold->LegacySize, ImVec2(x, cy - 20), U(TEXT), champName(r.champ).c_str());
             std::string sub = r.queue + "  ·  " + std::to_string((int)r.mins) + "m  ·  " + r.when + (r.role.empty() ? "" : "  ·  " + r.role);
             dl->AddText(ImVec2(x, cy + 2), U(MUTED), sub.c_str());
             float kx = o.x + rw * 0.56f;
             char kda[48];
             snprintf(kda, sizeof kda, "%d / %d / %d", r.k, r.de, r.a);
-            dl->AddText(fBold, fBold->FontSize * 1.1f, ImVec2(kx, cy - 21), U(TEXT), kda);
+            dl->AddText(fBold, fBold->LegacySize * 1.1f, ImVec2(kx, cy - 21), U(TEXT), kda);
             std::string kd2 = std::to_string(r.cs) + " CS  ·  " + compact(r.dmg) + " dmg  ·  " + compact(r.gold) + " gold";
             dl->AddText(ImVec2(kx, cy + 2), U(MUTED), kd2.c_str());
             const char* res = r.remake ? "Remake" : r.win ? "Win" : "Loss";
-            float resW = fBold->CalcTextSizeA(fBold->FontSize, FLT_MAX, 0, res).x;
-            dl->AddText(fBold, fBold->FontSize, ImVec2(b.x - resW - 36, cy - 9), U(rc), res);
+            float resW = fBold->CalcTextSizeA(fBold->LegacySize, FLT_MAX, 0, res).x;
+            dl->AddText(fBold, fBold->LegacySize, ImVec2(b.x - resW - 36, cy - 9), U(rc), res);
             // chevron
             float chx = b.x - 18, s = 5;
             if (open) dl->AddTriangleFilled(ImVec2(chx - s, cy + s / 2), ImVec2(chx + s, cy + s / 2), ImVec2(chx, cy - s / 2 - 1), U(MUTED));
@@ -1137,9 +1185,11 @@ static void matchHistory(float w) {
 }
 
 static void friendsPanel(float w);
+static void duoPanel(float w);
 static void sideColumn(float w) {
     ImGui::BeginGroup();
     friendsPanel(w);
+    duoPanel(w);
     struct C { int id = 0, n = 0, w = 0; double k = 0, d = 0, a = 0; };
     std::map<int, C> by;
     for (const Row& r : real) { C& c = by[r.champ]; c.id = r.champ, c.n++, c.w += r.win, c.k += r.k, c.d += r.de, c.a += r.a; }
@@ -1244,18 +1294,18 @@ static void masterySection() {
         bool hov = ImGui::IsItemHovered();
         ImDrawList* dl = ImGui::GetWindowDrawList();
         ImVec2 b(o.x + cw, o.y + h);
-        dl->AddRectFilled(o, b, U(ImVec4(0.04f, 0.06f, 0.1f, 0.8f)), 10);
+        dl->AddRectFilled(o, b, U(P(0.8f)), 10);
         artFill(dl, champArt(id, "tilePath"), o, b, (hov ? 0.5f : 0.28f) * pop, 10, 1);
-        dl->AddRectFilledMultiColor(ImVec2(o.x, o.y + h * 0.35f), b, U(ImVec4(0.02f, 0.03f, 0.06f, 0)), U(ImVec4(0.02f, 0.03f, 0.06f, 0)), U(ImVec4(0.02f, 0.03f, 0.06f, 0.95f)), U(ImVec4(0.02f, 0.03f, 0.06f, 0.95f)));
+        dl->AddRectFilledMultiColor(ImVec2(o.x, o.y + h * 0.35f), b, U(P(0)), U(P(0)), U(P(0.95f)), U(P(0.95f)));
         dl->AddRect(o, b, U(T().accent, hov ? 0.9f : 0.25f), 10, 0, hov ? 2.f : 1.f);
         if (ImTextureID t = image(champIcon(id))) dl->AddImageRounded(t, ImVec2(o.x + cw / 2 - 30, o.y + 18), ImVec2(o.x + cw / 2 + 30, o.y + 78), ImVec2(0, 0), ImVec2(1, 1), U(ImVec4(1, 1, 1, pop)), 30);
         dl->AddCircle(ImVec2(o.x + cw / 2, o.y + 48), 31, U(T().accent, 0.8f), 48, 2);
         std::string lv = "M" + std::to_string((int)num(m, "championLevel"));
-        dl->AddText(fBold, fBold->FontSize, ImVec2(o.x + 10, o.y + 8), U(T().accent), lv.c_str());
+        dl->AddText(fBold, fBold->LegacySize, ImVec2(o.x + 10, o.y + 8), U(T().accent), lv.c_str());
         std::string gr = str(m, "highestGrade");
         if (!gr.empty()) dl->AddText(ImVec2(b.x - ImGui::CalcTextSize(gr.c_str()).x - 10, o.y + 8), U(TEXT), gr.c_str());
         std::string nm = champName(id);
-        dl->AddText(fBold, fBold->FontSize, ImVec2(o.x + (cw - fBold->CalcTextSizeA(fBold->FontSize, FLT_MAX, 0, nm.c_str()).x) / 2, o.y + 88), U(TEXT), nm.c_str());
+        dl->AddText(fBold, fBold->LegacySize, ImVec2(o.x + (cw - fBold->CalcTextSizeA(fBold->LegacySize, FLT_MAX, 0, nm.c_str()).x) / 2, o.y + 88), U(TEXT), nm.c_str());
         std::string pts = compact(num(m, "championPoints") * pop) + " pts";
         dl->AddText(ImVec2(o.x + (cw - ImGui::CalcTextSize(pts.c_str()).x) / 2, o.y + 112), U(MUTED), pts.c_str());
         if (double lp = num(m, "lastPlayTime")) {
@@ -1299,7 +1349,7 @@ static void championPage() {
         float w = ImGui::GetContentRegionAvail().x, hh = 240;
         ImVec2 o = ImGui::GetCursorScreenPos();
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(o, ImVec2(o.x + w, o.y + hh), IM_COL32(0, 0, 0, 120), 10);
+        dl->AddRectFilled(o, ImVec2(o.x + w, o.y + hh), U(P(0.55f)), 10);
         artFill(dl, champArt(id, "uncenteredSplashPath"), o, ImVec2(o.x + w, o.y + hh), 0.9f, 10);
         dl->AddRectFilledMultiColor(ImVec2(o.x, o.y + hh * 0.4f), ImVec2(o.x + w, o.y + hh), 0, 0, U(T().bottom), U(T().bottom));
         ImGui::Dummy(ImVec2(w, hh - 82));
@@ -1476,6 +1526,7 @@ static void scoutSection() {
                 }
                 ImGui::EndGroup();
                 ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + 50));
+                ImGui::Dummy(ImVec2(0, 0)); // the row ends here (ImGui needs an item to grow the panel)
                 ImGui::PopID();
             }
             ImGui::EndChild();
@@ -1671,7 +1722,7 @@ static void friendsPanel(float w) {
             ImVec4 dot = activity == "In game" ? rgb(0x3ddc84) : !activity.empty() ? T().accent : status == "online" ? rgb(0x3ddc84) : status == "away" ? rgb(0xf0a030) : MUTED;
             dl->AddCircleFilled(ImVec2(o.x + 33, o.y + 33), 6, U(T().bottom));
             dl->AddCircleFilled(ImVec2(o.x + 33, o.y + 33), 4.5f, U(dot));
-            dl->AddText(fBold, fBold->FontSize, ImVec2(o.x + 46, o.y + 2), U(TEXT), name.substr(0, name.find('#')).c_str());
+            dl->AddText(fBold, fBold->LegacySize, ImVec2(o.x + 46, o.y + 2), U(TEXT), name.substr(0, name.find('#')).c_str());
             std::string sub = activity.empty() ? capWord(status) : activity;
             if (int c = (int)num(f, "champion")) sub += "  ·  " + champName(c);
             dl->AddText(ImVec2(o.x + 46, o.y + 21), U(activity.empty() ? MUTED : dot), sub.c_str());
@@ -1735,7 +1786,7 @@ static void reportCardWindow() {
         float w = ImGui::GetContentRegionAvail().x, hh = 170;
         ImVec2 o = ImGui::GetCursorScreenPos();
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(o, ImVec2(o.x + w, o.y + hh), IM_COL32(0, 0, 0, 120), 10);
+        dl->AddRectFilled(o, ImVec2(o.x + w, o.y + hh), U(P(0.55f)), 10);
         artFill(dl, champArt(r->champ, "uncenteredSplashPath"), o, ImVec2(o.x + w, o.y + hh), 0.85f, 10);
         dl->AddRectFilledMultiColor(o, ImVec2(o.x + w, o.y + hh), U(T().bottom, 0.95f), U(T().bottom, 0.1f), U(T().bottom, 0.1f), U(T().bottom, 0.95f));
         ImGui::SetCursorScreenPos(ImVec2(o.x + 16, o.y + 18));
@@ -1753,8 +1804,8 @@ static void reportCardWindow() {
         ImVec2 c(o.x + w - 80, o.y + hh / 2);
         dl->AddCircleFilled(c, 54, U(T().bottom, 0.9f), 48);
         dl->AddCircle(c, 54, U(gc), 48, 4);
-        ImVec2 ts = fHuge->CalcTextSizeA(fHuge->FontSize, FLT_MAX, 0, grade);
-        dl->AddText(fHuge, fHuge->FontSize, ImVec2(c.x - ts.x / 2, c.y - ts.y / 2), U(gc), grade);
+        ImVec2 ts = fHuge->CalcTextSizeA(fHuge->LegacySize, FLT_MAX, 0, grade);
+        dl->AddText(fHuge, fHuge->LegacySize, ImVec2(c.x - ts.x / 2, c.y - ts.y / 2), U(gc), grade);
         ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + hh + 10));
 
         if (base.size() < 3) muted("Play a few more games and LoL Stats will grade each one against your own average.");
@@ -1786,6 +1837,10 @@ static void reportCardWindow() {
         }
         for (const std::string& b : badges) textCol(T().accent, "*  " + b);
         if (r->multi >= 3) textCol(T().accent, std::string("*  ") + (r->multi >= 5 ? "PENTAKILL" : r->multi == 4 ? "Quadra kill" : "Triple kill"));
+        const json& g = obj(prefs, "goals"); // how this game did against your goals
+        char gl[96];
+        if (double cs = num(g, "cs")) { double v = r->cs / std::max(r->mins, 1.0); snprintf(gl, sizeof gl, "Goal %.1f CS/min: this game %.1f", cs, v); textCol(v >= cs ? WIN : MUTED, gl); }
+        if (double kda = num(g, "kda")) { snprintf(gl, sizeof gl, "Goal %.1f KDA: this game %.2f", kda, r->kda()); textCol(r->kda() >= kda ? WIN : MUTED, gl); }
         ImGui::Spacing();
         if (button("Close", true)) keep = false;
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) keep = false;
@@ -1813,7 +1868,7 @@ static void drawShareCard(ImVec2 o, float W, float H) {
     if (!top.empty()) artFill(dl, champArt(top[0].id, "uncenteredSplashPath"), ImVec2(o.x + W * 0.35f, o.y), b, 0.6f, 18);
     dl->AddRectFilledMultiColor(ImVec2(o.x + W * 0.35f, o.y), b, U(T().bottom), U(T().bottom, 0.15f), U(T().bottom, 0.15f), U(T().bottom));
     dl->AddRectFilledMultiColor(ImVec2(o.x, o.y + H * 0.55f), b, U(T().bottom, 0), U(T().bottom, 0), U(T().bottom, 0.9f), U(T().bottom, 0.9f));
-    dl->AddRect(o, b, U(T().accent, 0.8f), 18, 0, 2);
+    dl->AddRect(o, b, U(T().accent, 0.8f), 18, 0, 2.f);
 
     // who
     ImVec2 c(o.x + 90, o.y + 95);
@@ -1839,7 +1894,7 @@ static void drawShareCard(ImVec2 o, float W, float H) {
         ImVec2 m(o.x + 200, o.y + 130);
         ImVec2 dia[4] = {{m.x, m.y - 18}, {m.x + 18, m.y}, {m.x, m.y + 18}, {m.x - 18, m.y}};
         dl->AddConvexPolyFilled(dia, 4, U(tc, 0.3f));
-        dl->AddPolyline(dia, 4, U(tc), ImDrawFlags_Closed, 2);
+        dl->AddPolyline(dia, 4, U(tc), ImDrawFlags_Closed, 2.f);
         bool noDiv = tier == "MASTER" || tier == "GRANDMASTER" || tier == "CHALLENGER" || div.empty() || div == "NA";
         std::string rk = ranked ? capWord(tier) + (noDiv ? "" : " " + div) + "  " + std::to_string((int)num(q, "leaguePoints")) + " LP" : "Unranked";
         dl->AddText(fBig, 28, ImVec2(m.x + 30, m.y - 16), U(tc), rk.c_str());
@@ -1857,19 +1912,19 @@ static void drawShareCard(ImVec2 o, float W, float H) {
     std::pair<std::string, std::string> nums[] = {{std::to_string(n), season.empty() ? "recent games" : "games this season"}, {std::to_string(pct(wins, n)) + "%", "win rate"}, {kda, "KDA"}, {cpm, "CS / min"}};
     for (int i = 0; i < 4; i++) {
         ImVec2 p(o.x + 40 + i * 150, o.y + 200);
-        dl->AddRectFilled(p, ImVec2(p.x + 138, p.y + 78), IM_COL32(0, 0, 0, 120), 10);
+        dl->AddRectFilled(p, ImVec2(p.x + 138, p.y + 78), U(P(0.55f)), 10);
         dl->AddRect(p, ImVec2(p.x + 138, p.y + 78), U(T().accent, 0.4f), 10);
         dl->AddText(fBig, 32, ImVec2(p.x + 14, p.y + 8), U(i == 1 ? (wins * 2 >= n ? WIN : LOSS) : TEXT), nums[i].first.c_str());
         dl->AddText(ImVec2(p.x + 14, p.y + 48), U(MUTED), nums[i].second.c_str());
     }
 
     // best champions
-    dl->AddText(fBold, fBold->FontSize, ImVec2(o.x + 40, o.y + 300), U(T().accent), "MOST PLAYED");
+    dl->AddText(fBold, fBold->LegacySize, ImVec2(o.x + 40, o.y + 300), U(T().accent), "MOST PLAYED");
     for (size_t i = 0; i < top.size() && i < 3; i++) {
         ImVec2 p(o.x + 40 + i * 200, o.y + 330);
         if (ImTextureID t = image(champIcon(top[i].id))) dl->AddImageRounded(t, p, ImVec2(p.x + 56, p.y + 56), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 10);
-        dl->AddRect(p, ImVec2(p.x + 56, p.y + 56), U(T().accent, 0.7f), 10, 0, 2);
-        dl->AddText(fBold, fBold->FontSize, ImVec2(p.x + 66, p.y + 6), U(TEXT), champName(top[i].id).c_str());
+        dl->AddRect(p, ImVec2(p.x + 56, p.y + 56), U(T().accent, 0.7f), 10, 0, 2.f);
+        dl->AddText(fBold, fBold->LegacySize, ImVec2(p.x + 66, p.y + 6), U(TEXT), champName(top[i].id).c_str());
         dl->AddText(ImVec2(p.x + 66, p.y + 30), U(MUTED), (std::to_string(top[i].n) + " games  ·  " + std::to_string(pct(top[i].w, top[i].n)) + "%").c_str());
     }
 
@@ -1932,6 +1987,369 @@ static void shareCardWindow() {
     ImGui::PopStyleColor();
 }
 
+// ---------- today's session ----------
+
+static double dayStartMs() { // a gaming day runs from 5 AM, so a late night still counts as "today"
+    time_t t = time(nullptr);
+    tm lt{};
+    localtime_s(&lt, &t);
+    if (lt.tm_hour < 5) {
+        t -= 86400;
+        localtime_s(&lt, &t);
+    }
+    lt.tm_hour = 5, lt.tm_min = lt.tm_sec = 0;
+    return (double)mktime(&lt) * 1000;
+}
+
+static json soloNow() { // your current Solo/Duo rank as an LP point
+    for (const json& q : arr(obj(D, "ranked"), "queues"))
+        if (str(q, "queueType") == "RANKED_SOLO_5x5" && !str(q, "tier").empty() && str(q, "tier") != "NONE")
+            return json{{"tier", str(q, "tier")}, {"div", str(q, "division")}, {"lp", num(q, "leaguePoints")}};
+    return json();
+}
+
+static void todayPanel(float w, float h) {
+    double start = dayStartMs();
+    std::vector<const Row*> today;
+    for (const Row& r : season.empty() ? real : season) if (r.created >= start) today.push_back(&r);
+    if (beginPanel("today", w, h)) {
+        heading("Today's session", "since 5 AM");
+        if (today.empty()) muted("No games yet today. Good luck out there!");
+        else {
+            int wins = 0;
+            double mins = 0;
+            for (auto* r : today) wins += r->win, mins += r->mins;
+            int n = (int)today.size();
+            ImGui::PushFont(fBig);
+            textCol(WIN, std::to_string(wins) + "W");
+            ImGui::SameLine(0, 6);
+            textCol(LOSS, std::to_string(n - wins) + "L");
+            ImGui::PopFont();
+            ImGui::SameLine(0, 18);
+            ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 10);
+            muted("%d%% win rate  ·  %dh %02dm played", pct(wins, n), (int)mins / 60, (int)mins % 60);
+            // LP today: the last snapshot before today (or the first one today) against now
+            const json *base = nullptr, *cur = nullptr;
+            for (const json& p : arr(obj(D, "history"), "lp")) {
+                if (str(p, "queue") != "RANKED_SOLO_5x5") continue;
+                if (num(p, "t") < start || !base) base = &p;
+                cur = &p;
+            }
+            if (base && cur && base != cur) {
+                int d = rankValue(*cur) - rankValue(*base);
+                ImGui::SameLine(0, 18);
+                textCol(d >= 0 ? WIN : LOSS, (d >= 0 ? "+" : "") + std::to_string(d) + " LP today");
+            }
+            for (int i = 0; i < n && i < 30; i++) { // oldest -> newest
+                const Row* r = today[n - 1 - i];
+                if (i) ImGui::SameLine(0, 3);
+                ImVec2 p = ImGui::GetCursorScreenPos();
+                ImGui::PushID(i);
+                ImGui::InvisibleButton("t", ImVec2(14, 22));
+                ImGui::GetWindowDrawList()->AddRectFilled(p, ImVec2(p.x + 14, p.y + 22), U(r->win ? WIN : LOSS), 3);
+                tip(champName(r->champ) + (r->win ? "  ·  Victory" : "  ·  Defeat"), std::to_string(r->k) + "/" + std::to_string(r->de) + "/" + std::to_string(r->a) + "  ·  " + r->when);
+                ImGui::PopID();
+            }
+            bool tilt = n >= 3 && !today[0]->win && !today[1]->win && !today[2]->win;
+            if (tilt && (!prefs.contains("tiltNudge") || truthy(prefs, "tiltNudge")))
+                textCol(rgb(0xf0a030), "3 losses in a row. Maybe take a short break: stretch, grab some water.");
+        }
+    }
+    endPanel();
+}
+
+// ---------- goals ----------
+
+static bool goalsEdit = false;
+static const char* GOAL_RANKS[] = {"None", "Iron IV", "Iron III", "Iron II", "Iron I", "Bronze IV", "Bronze III", "Bronze II", "Bronze I", "Silver IV", "Silver III",
+                                   "Silver II", "Silver I", "Gold IV", "Gold III", "Gold II", "Gold I", "Platinum IV", "Platinum III", "Platinum II", "Platinum I",
+                                   "Emerald IV", "Emerald III", "Emerald II", "Emerald I", "Diamond IV", "Diamond III", "Diamond II", "Diamond I", "Master"};
+static int goalRankValue(int idx) { return idx >= 29 ? 2800 : (idx - 1) * 100; } // index 1 = Iron IV = 0
+
+static double recentAvg(int n, double (*f)(const Row&)) {
+    double s = 0;
+    int k = 0;
+    for (const Row& r : real) { if (k == n) break; s += f(r), k++; }
+    return k ? s / k : 0;
+}
+
+static void goalsPanel(float w, float h) {
+    const json& g = obj(prefs, "goals");
+    if (beginPanel("goals", w, h)) {
+        heading("Goals");
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 50);
+        if (ImGui::SmallButton(g.empty() ? "Set" : "Edit")) goalsEdit = true;
+        int rk = (int)num(g, "rank");
+        double cs = num(g, "cs"), kda = num(g, "kda"), wr = num(g, "wr");
+        if (!rk && !cs && !kda && !wr) muted("Pick something to work toward: a rank, CS per minute, KDA or win rate.");
+        float bw = ImGui::GetContentRegionAvail().x;
+        auto line = [&](const std::string& label, float frac, const std::string& detail) {
+            ImGui::TextUnformatted(label.c_str());
+            ImGui::SameLine();
+            muted("%s", detail.c_str());
+            bar(frac * intro(0.4f), bw, 6, frac >= 1 ? WIN : T().accent);
+        };
+        if (rk) {
+            json now = soloNow();
+            int target = goalRankValue(rk), cur = now.is_null() ? 0 : rankValue(now), from = (int)num(g, "rankFrom", cur);
+            float f = cur >= target ? 1 : target > from ? (float)(cur - from) / (target - from) : 0;
+            line(std::string("Reach ") + GOAL_RANKS[rk], std::max(0.f, f), cur >= target ? "reached!" : std::to_string(target - cur) + " LP to go");
+        }
+        char lb[48], b[64];
+        if (cs) {
+            double v = recentAvg(10, [](const Row& r) { return r.cs / std::max(r.mins, 1.0); });
+            snprintf(lb, sizeof lb, "%.1f CS per minute", cs), snprintf(b, sizeof b, "%.1f now (last 10 games)", v);
+            line(lb, (float)(v / cs), b);
+        }
+        if (kda) {
+            double v = recentAvg(10, [](const Row& r) { return r.kda(); });
+            snprintf(lb, sizeof lb, "%.1f KDA", kda), snprintf(b, sizeof b, "%.2f now (last 10 games)", v);
+            line(lb, (float)(v / kda), b);
+        }
+        if (wr) {
+            double v = recentAvg(20, [](const Row& r) { return r.win ? 100.0 : 0.0; });
+            snprintf(lb, sizeof lb, "%d%% win rate", (int)wr), snprintf(b, sizeof b, "%.0f%% now (last 20 games)", v);
+            line(lb, (float)(v / wr), b);
+        }
+    }
+    endPanel();
+}
+
+static void goalsWindow() {
+    if (!goalsEdit) return;
+    ImGui::OpenPopup("Goals");
+    ImGui::SetNextWindowSize(ImVec2(420, 0));
+    ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x * 0.5f, ImGui::GetIO().DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    if (ImGui::BeginPopupModal("Goals", &goalsEdit, ImGuiWindowFlags_AlwaysAutoResize)) {
+        static int rk = 0;
+        static float cs = 0, kda = 0;
+        static int wr = 0;
+        if (ImGui::IsWindowAppearing()) {
+            const json& g = obj(prefs, "goals");
+            rk = (int)num(g, "rank"), cs = (float)num(g, "cs"), kda = (float)num(g, "kda"), wr = (int)num(g, "wr");
+        }
+        muted("Leave a goal at 0 (or None) to skip it.");
+        ImGui::Combo("Solo/Duo rank", &rk, GOAL_RANKS, IM_ARRAYSIZE(GOAL_RANKS));
+        ImGui::SliderFloat("CS per minute", &cs, 0, 10, cs ? "%.1f" : "off");
+        ImGui::SliderFloat("KDA", &kda, 0, 8, kda ? "%.1f" : "off");
+        ImGui::SliderInt("Win rate %", &wr, 0, 80, wr ? "%d%%" : "off");
+        if (button("Save", true)) {
+            json now = soloNow();
+            int fromOld = (int)num(obj(prefs, "goals"), "rankFrom", -1);
+            prefs["goals"] = json{{"rank", rk}, {"cs", std::round(cs * 10) / 10}, {"kda", std::round(kda * 10) / 10}, {"wr", wr},
+                                  {"rankFrom", fromOld >= 0 && rk == (int)num(obj(prefs, "goals"), "rank") ? fromOld : (now.is_null() ? 0 : rankValue(now))}};
+            savePrefs();
+            goalsEdit = false;
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Cancel")) goalsEdit = false;
+        ImGui::EndPopup();
+    }
+}
+
+// ---------- augments (ARAM: Mayhem and Arena, from your saved games) ----------
+
+static void augmentSection() {
+    struct A { int n = 0, w = 0; };
+    std::map<int, A> one;
+    std::map<std::pair<int, int>, A> two;
+    std::map<int, std::map<int, A>> perChamp;
+    int games = 0;
+    for (const Row& r : season.empty() ? real : season) {
+        auto ids = augIds(r.st);
+        if (ids.empty()) continue;
+        games++;
+        std::sort(ids.begin(), ids.end());
+        for (size_t i = 0; i < ids.size(); i++) {
+            one[ids[i]].n++, one[ids[i]].w += r.win;
+            perChamp[r.champ][ids[i]].n++, perChamp[r.champ][ids[i]].w += r.win;
+            for (size_t j = i + 1; j < ids.size(); j++) two[{ids[i], ids[j]}].n++, two[{ids[i], ids[j]}].w += r.win;
+        }
+    }
+    if (games < 3) return;
+    heading("Augments", std::to_string(games) + " of your games with augments  ·  your own picks and results");
+    float gap = ImGui::GetStyle().ItemSpacing.x, lw = pageW * 0.5f - gap / 2;
+    auto augName = [](int id) { auto it = augs.find(id); return it == augs.end() || it->second.name.empty() ? "Augment " + std::to_string(id) : it->second.name; };
+    auto augCol = [](int id) { auto it = augs.find(id); return it == augs.end() ? TEXT : rarityColor(it->second.rarity); };
+
+    std::vector<std::pair<int, A>> list(one.begin(), one.end());
+    std::sort(list.begin(), list.end(), [](auto& a, auto& b) { return a.second.n != b.second.n ? a.second.n > b.second.n : a.second.w > b.second.w; });
+    if (list.size() > 10) list.resize(10);
+    if (beginPanel("augs1", lw)) {
+        heading("Your most picked");
+        if (ImGui::BeginTable("au", 3, ImGuiTableFlags_SizingFixedFit)) {
+            ImGui::TableSetupColumn("Augment", ImGuiTableColumnFlags_WidthStretch);
+            ImGui::TableSetupColumn("Games");
+            ImGui::TableSetupColumn("Win rate");
+            ImGui::TableHeadersRow();
+            for (auto& [id, a] : list) {
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn();
+                ImGui::PushID(id);
+                augIcon(id, 22);
+                ImGui::PopID();
+                ImGui::SameLine();
+                textCol(augCol(id), augName(id));
+                ImGui::TableNextColumn(); ImGui::Text("%d", a.n);
+                ImGui::TableNextColumn(); textCol(a.w * 2 >= a.n ? WIN : LOSS, std::to_string(pct(a.w, a.n)) + "%");
+                bar(a.w / (float)a.n * intro(0.4f), 60, 4, a.w * 2 >= a.n ? WIN : LOSS);
+            }
+            ImGui::EndTable();
+        }
+    }
+    endPanel();
+    ImGui::SameLine();
+
+    std::vector<std::pair<std::pair<int, int>, A>> pairs;
+    for (auto& [k, a] : two) if (a.n >= 2) pairs.push_back({k, a});
+    std::sort(pairs.begin(), pairs.end(), [](auto& a, auto& b) {
+        double x = a.second.w / (double)a.second.n, y = b.second.w / (double)b.second.n;
+        return x != y ? x > y : a.second.n > b.second.n;
+    });
+    if (pairs.size() > 6) pairs.resize(6);
+    if (beginPanel("augs2", pageW - lw - gap)) {
+        heading("Best together", "augment pairs you took 2+ times");
+        if (pairs.empty()) muted("Take the same two augments together twice and they'll show up here.");
+        for (auto& [k, a] : pairs) {
+            ImGui::PushID(k.first * 7919 + k.second);
+            augIcon(k.first, 22);
+            ImGui::SameLine(0, 2);
+            augIcon(k.second, 22);
+            ImGui::SameLine();
+            ImGui::TextUnformatted((augName(k.first) + " + " + augName(k.second)).c_str());
+            ImGui::SameLine();
+            muted("%d games  ·", a.n);
+            ImGui::SameLine();
+            textCol(a.w * 2 >= a.n ? WIN : LOSS, std::to_string(pct(a.w, a.n)) + "%");
+            ImGui::PopID();
+        }
+        // best augment on each of your most-played augment champions
+        std::vector<std::pair<int, int>> champsByGames;
+        for (auto& [c, m] : perChamp) { int n = 0; for (auto& [_, a] : m) n = std::max(n, a.n); champsByGames.push_back({n, c}); }
+        std::sort(champsByGames.rbegin(), champsByGames.rend());
+        bool title = false;
+        for (size_t i = 0; i < champsByGames.size() && i < 4; i++) {
+            int c = champsByGames[i].second, best = 0;
+            A ba;
+            for (auto& [id, a] : perChamp[c])
+                if (a.n >= 2 && (a.w * ba.n > ba.w * a.n || (a.w * ba.n == ba.w * a.n && a.n > ba.n) || !best)) best = id, ba = a;
+            if (!best) continue;
+            if (!title) { ImGui::Spacing(); heading("Best on your champions"); title = true; }
+            ImGui::PushID(c);
+            imageBox(champIcon(c), 22, 11);
+            ImGui::SameLine();
+            ImGui::TextUnformatted(champName(c).c_str());
+            ImGui::SameLine();
+            augIcon(best, 22);
+            ImGui::SameLine();
+            textCol(augCol(best), augName(best));
+            ImGui::SameLine();
+            muted("%d games  ·  %d%%", ba.n, pct(ba.w, ba.n));
+            ImGui::PopID();
+        }
+    }
+    endPanel();
+}
+
+// ---------- duo partners ----------
+
+static void duoPanel(float w) {
+    const json& teams = obj(obj(D, "history"), "teams");
+    if (teams.empty()) return;
+    struct A { int n = 0, w = 0; };
+    std::map<std::string, A> by;
+    for (const Row& r : season) for (const json& name : arr(teams, std::to_string(r.gameId).c_str())) if (name.is_string()) { A& a = by[name.get<std::string>()]; a.n++, a.w += r.win; }
+    std::vector<std::pair<std::string, A>> list;
+    for (auto& [n, a] : by) if (a.n >= 2) list.push_back({n, a});
+    if (list.empty()) return;
+    std::sort(list.begin(), list.end(), [](auto& a, auto& b) { return a.second.n != b.second.n ? a.second.n > b.second.n : a.second.w > b.second.w; });
+    if (list.size() > 8) list.resize(8);
+    std::set<std::string> friends;
+    if (friendsData.is_array()) for (const json& f : friendsData) friends.insert(str(f, "name"));
+    if (beginPanel("duos", w)) {
+        heading("Duo partners", "on your team 2+ times  ·  click to view");
+        for (size_t i = 0; i < list.size(); i++) {
+            auto& [name, a] = list[i];
+            ImGui::PushID((int)i);
+            ImVec2 o = ImGui::GetCursorScreenPos();
+            float rw = ImGui::GetContentRegionAvail().x;
+            if (ImGui::InvisibleButton("d", ImVec2(rw, 26))) lookup(name);
+            if (ImGui::IsItemHovered()) ImGui::GetWindowDrawList()->AddRectFilled(o, ImVec2(o.x + rw, o.y + 26), U(TEXT, 0.06f), 5);
+            tip("View " + name.substr(0, name.find('#')) + "'s stats", name);
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            std::string nm = name.substr(0, name.find('#'));
+            dl->AddText(fBold, fBold->LegacySize, ImVec2(o.x + 4, o.y + 3), U(TEXT), nm.c_str());
+            float nx = o.x + 10 + fBold->CalcTextSizeA(fBold->LegacySize, FLT_MAX, 0, nm.c_str()).x;
+            if (friends.count(name)) dl->AddText(ImVec2(nx, o.y + 4), U(T().accent), "friend");
+            std::string st = std::to_string(a.n) + " games  ·  " + std::to_string(pct(a.w, a.n)) + "%";
+            dl->AddText(ImVec2(o.x + rw - ImGui::CalcTextSize(st.c_str()).x - 4, o.y + 4), U(a.w * 2 >= a.n ? WIN : LOSS), st.c_str());
+            ImGui::PopID();
+        }
+    }
+    endPanel();
+}
+
+// ---------- you vs the player you're looking at ----------
+
+
+static void compareSection() {
+    if (shown.empty() || myReal.empty() || real.empty()) return;
+    struct S { double wr, kda, csm, dpm, gpm, vis; int top; std::string rank; };
+    auto sum = [](const std::vector<Row>& rs, const json& d) {
+        S s{};
+        double k = 0, de = 0, a = 0, cs = 0, dmg = 0, gold = 0, vis = 0, mins = 0;
+        int w = 0;
+        std::map<int, int> cnt;
+        for (const Row& r : rs) w += r.win, k += r.k, de += r.de, a += r.a, cs += r.cs, dmg += r.dmg, gold += r.gold, vis += r.vision, mins += r.mins, cnt[r.champ]++;
+        double n = std::max<double>(1, rs.size());
+        mins = std::max(mins, 1.0);
+        s.wr = 100.0 * w / n, s.kda = (k + a) / std::max(de, 1.0), s.csm = cs / mins, s.dpm = dmg / mins, s.gpm = gold / mins, s.vis = vis / n;
+        int best = 0;
+        for (auto& [c, x] : cnt) if (x > best) best = x, s.top = c;
+        s.rank = "Unranked";
+        for (const json& q : arr(obj(d, "ranked"), "queues"))
+            if (str(q, "queueType") == "RANKED_SOLO_5x5" && !str(q, "tier").empty() && str(q, "tier") != "NONE")
+                s.rank = capWord(str(q, "tier")) + " " + str(q, "division") + "  " + std::to_string((int)num(q, "leaguePoints")) + " LP";
+        return s;
+    };
+    S me = sum(myReal, myD), them = sum(real, D);
+    std::string theirName = str(obj(D, "summoner"), "gameName", shown);
+    if (beginPanel("compare", pageW)) {
+        heading(("You vs " + theirName).c_str(), "your recent games against theirs");
+        if (ImGui::BeginTable("cmp", 3, ImGuiTableFlags_SizingStretchSame | ImGuiTableFlags_RowBg)) {
+            ImGui::TableSetupColumn("");
+            ImGui::TableSetupColumn("You");
+            ImGui::TableSetupColumn(theirName.c_str());
+            ImGui::TableHeadersRow();
+            auto row = [&](const char* label, double a, double b, int dec, const char* unit) {
+                char x[32], y[32];
+                snprintf(x, sizeof x, "%.*f%s", dec, a, unit);
+                snprintf(y, sizeof y, "%.*f%s", dec, b, unit);
+                ImGui::TableNextRow();
+                ImGui::TableNextColumn(); muted("%s", label);
+                ImGui::TableNextColumn(); textCol(a > b * 1.02 ? WIN : TEXT, x);
+                ImGui::TableNextColumn(); textCol(b > a * 1.02 ? WIN : TEXT, y);
+            };
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn(); muted("Solo/Duo");
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(me.rank.c_str());
+            ImGui::TableNextColumn(); ImGui::TextUnformatted(them.rank.c_str());
+            row("Win rate", me.wr, them.wr, 0, "%");
+            row("KDA", me.kda, them.kda, 2, "");
+            row("CS per minute", me.csm, them.csm, 1, "");
+            row("Damage per minute", me.dpm, them.dpm, 0, "");
+            row("Gold per minute", me.gpm, them.gpm, 0, "");
+            row("Vision per game", me.vis, them.vis, 1, "");
+            ImGui::TableNextRow();
+            ImGui::TableNextColumn(); muted("Most played");
+            ImGui::TableNextColumn(); imageBox(champIcon(me.top), 20, 10); ImGui::SameLine(); ImGui::TextUnformatted(champName(me.top).c_str());
+            ImGui::TableNextColumn(); imageBox(champIcon(them.top), 20, 10); ImGui::SameLine(); ImGui::TextUnformatted(champName(them.top).c_str());
+            ImGui::EndTable();
+        }
+    }
+    endPanel();
+}
+
 // ---------- settings ----------
 
 static void settingsWindow() {
@@ -1972,6 +2390,8 @@ static void settingsWindow() {
             heading("Notifications");
             check("Match found: notify me when League isn't the active window", "queueAlert");
             check("Show a report card after each game", "reportCard");
+            bool tilt = !prefs.contains("tiltNudge") || truthy(prefs, "tiltNudge");
+            if (ImGui::Checkbox("Suggest a break after 3 losses in a row", &tilt)) prefs["tiltNudge"] = tilt, savePrefs();
             if (ImGui::SmallButton("Test notification")) trayNotify("Match found!", "Your League match is ready. Accept it in the client.");
             if (changed) saveSettings();
         } else {
@@ -1986,10 +2406,44 @@ static void settingsWindow() {
 
 // ---------- frame ----------
 
+static void applyLook() {
+    static int applied = -1;
+    if (applied == themeIdx) return;
+    applied = themeIdx;
+    bool light = T().light;
+    TEXT = light ? rgb(0x1c2433) : rgb(0xf0e6d2);
+    MUTED = light ? rgb(0x5d6676) : rgb(0xa09b8c);
+    PANEL = light ? rgb(0xffffff) : rgb(0x0a0f1a);
+    ImVec4* c = ImGui::GetStyle().Colors;
+    ImVec4 ink = light ? ImVec4(0, 0, 0, 1) : ImVec4(1, 1, 1, 1);
+    auto a = [&](float x) { return ImVec4(ink.x, ink.y, ink.z, x); };
+    c[ImGuiCol_Text] = TEXT;
+    c[ImGuiCol_TextDisabled] = MUTED;
+    c[ImGuiCol_FrameBg] = light ? a(0.06f) : ImVec4(0, 0, 0, 0.45f);
+    c[ImGuiCol_FrameBgHovered] = a(0.1f);
+    c[ImGuiCol_FrameBgActive] = a(0.14f);
+    c[ImGuiCol_Button] = a(0.07f);
+    c[ImGuiCol_ButtonHovered] = a(0.14f);
+    c[ImGuiCol_ButtonActive] = a(0.2f);
+    c[ImGuiCol_Header] = a(0.06f);
+    c[ImGuiCol_HeaderHovered] = a(0.12f);
+    c[ImGuiCol_HeaderActive] = a(0.16f);
+    c[ImGuiCol_TableHeaderBg] = a(0.04f);
+    c[ImGuiCol_TableRowBgAlt] = a(0.025f);
+    c[ImGuiCol_TableBorderLight] = a(0.06f);
+    c[ImGuiCol_TableBorderStrong] = a(0.1f);
+    c[ImGuiCol_Separator] = a(0.08f);
+    c[ImGuiCol_PopupBg] = light ? rgb(0xfbfaf7, 0.99f) : rgb(0x0b1220, 0.98f);
+    c[ImGuiCol_ScrollbarGrab] = a(0.18f);
+    c[ImGuiCol_ScrollbarGrabHovered] = a(0.28f);
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, light ? 0.35f : 0.6f);
+}
+
 void dashboardTick() { poll(); }
 
 void dashboardFrame() {
     readReduceMotion();
+    applyLook();
     ImVec4* sc = ImGui::GetStyle().Colors; // widgets follow the chosen background's accent
     sc[ImGuiCol_CheckMark] = sc[ImGuiCol_SliderGrab] = T().accent;
     sc[ImGuiCol_TitleBg] = sc[ImGuiCol_TitleBgActive] = T().top;
@@ -2021,6 +2475,12 @@ void dashboardFrame() {
         if (!strcmp(v, "report") && !rows.empty() && !reportGame) reportGame = rows[0].gameId;
         if ((!strcmp(v, "share") || !strcmp(v, "sharesave")) && !D.is_null() && !g_capture.done) shareOpen = true;
         if (!strcmp(v, "season")) ImGui::SetScrollY(1000);
+        if (!strncmp(v, "theme:", 6)) themeIdx = std::clamp(atoi(v + 6), 0, (int)IM_ARRAYSIZE(THEMES) - 1);
+        if (!strncmp(v, "motion:", 7)) motionIdx = std::clamp(atoi(v + 7), 0, (int)IM_ARRAYSIZE(MOTIONS) - 1);
+        if (!strcmp(v, "goals")) goalsEdit = true;
+        static bool compared = false;
+        if (!strcmp(v, "compare") && !compared && !myReal.empty() && friendsData.is_array())
+            for (const json& f : friendsData) if (str(f, "status") != "offline" && str(f, "name").find('#') != std::string::npos) { lookup(str(f, "name")), compared = true; break; }
     }
     float avail = ImGui::GetContentRegionAvail().x;
     pageW = std::min(avail, 1400.f);
@@ -2048,12 +2508,26 @@ void dashboardFrame() {
         scoutSection();
         profileSection();
         ImGui::Spacing();
+        if (shown.empty()) { // your own account: today's session and goals side by side
+            float gap = ImGui::GetStyle().ItemSpacing.x, tw = pageW * 0.58f;
+            int goals = 0; // the two panels share a height that fits every goal set
+            for (const char* k : {"rank", "cs", "kda", "wr"}) goals += num(obj(prefs, "goals"), k) != 0;
+            float h = std::max(150.f, 62 + goals * 40.f);
+            todayPanel(tw, h);
+            ImGui::SameLine();
+            goalsPanel(pageW - tw - gap, h);
+        } else {
+            compareSection();
+        }
+        ImGui::Spacing();
         rankedSection();
         ImGui::Spacing();
         formSection();
         ImGui::Spacing();
         if (shown.empty() && !season.empty()) {
             seasonSection();
+            ImGui::Spacing();
+            augmentSection();
             ImGui::Spacing();
         }
         float gap = ImGui::GetStyle().ItemSpacing.x, sideW = std::max(320.f, pageW * 0.32f);
@@ -2072,6 +2546,7 @@ void dashboardFrame() {
     reportCardWindow();
     shareCardWindow();
     settingsWindow();
+    goalsWindow();
     ImGui::End();
 }
 
@@ -2081,10 +2556,20 @@ void dashboardInit() {
     loadPrefs();
     float s = ImGui_ImplWin32_GetDpiScaleForMonitor(MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY));
     ImGuiIO& io = ImGui::GetIO();
-    static const ImWchar ranges[] = {0x0020, 0x024F, 0x0370, 0x03FF, 0x0400, 0x04FF, 0x2013, 0x2026, 0x2190, 0x2193, 0}; // Latin, Greek, Cyrillic, punctuation
+    // Characters are rendered as they're needed, so any script works: Segoe UI first, then Windows' own
+    // Korean, Japanese, Chinese, emoji and symbol fonts fill in what it lacks (player names, status messages).
     auto font = [&](const char* file, float px) {
-        ImFont* f = io.Fonts->AddFontFromFileTTF(file, px * s, nullptr, ranges);
-        return f ? f : io.Fonts->AddFontDefault();
+        ImFont* f = io.Fonts->AddFontFromFileTTF(file, px * s);
+        if (!f) return io.Fonts->AddFontDefault();
+        for (const char* fb : {"malgun.ttf", "YuGothM.ttc", "msyh.ttc", "seguiemj.ttf", "seguisym.ttf", "seguihis.ttf", "javatext.ttf",
+                               "himalaya.ttf", "Nirmala.ttc", "LeelawUI.ttf", "ebrima.ttf"}) { // + historic, Javanese, Tibetan, Indic, Thai, African
+            std::string path = std::string("C:\\Windows\\Fonts\\") + fb;
+            if (GetFileAttributesA(path.c_str()) == INVALID_FILE_ATTRIBUTES) continue;
+            ImFontConfig cfg;
+            cfg.MergeMode = true;
+            io.Fonts->AddFontFromFileTTF(path.c_str(), px * s, &cfg);
+        }
+        return f;
     };
     fBody = font("C:\\Windows\\Fonts\\segoeui.ttf", 17);
     fBold = font("C:\\Windows\\Fonts\\segoeuib.ttf", 17);

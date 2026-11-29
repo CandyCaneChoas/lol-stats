@@ -1,12 +1,11 @@
 // LoL Stats engine - connects to the locally running League of Legends client (the "LCU" API)
-// and serves its data on 127.0.0.1 to the C++ window (ui/, LoLStats.exe), plus the in-game overlay.
+// and serves its data on 127.0.0.1 to the C++ window and in-game overlay (ui/, LoLStats.exe).
 //
 // Build for Windows:  go build -ldflags="-s -w -H windowsgui" -o lolstats-engine.exe .
 package main
 
 import (
 	"crypto/tls"
-	"embed"
 	"encoding/base64"
 	"encoding/json"
 	"errors"
@@ -28,12 +27,7 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
-
-	webview2 "github.com/jchv/go-webview2"
 )
-
-//go:embed web
-var webFS embed.FS
 
 // ---------- Finding the League client ----------
 
@@ -696,41 +690,10 @@ func handleAugStats(w http.ResponseWriter, r *http.Request) {
 	w.Write(augStatsJSON)
 }
 
-// Overlay HUD strip size and the page color that is keyed out (see-through). The key is near-black so
-// anti-aliased edges against the dark strip blend invisibly instead of leaving a colored fringe.
-const hudW, hudH, hudKey = 380, 128, 0x030201 // strip + augment plate; COLORREF 0x00BBGGRR = rgb(1,2,3)
-
-// hudStyle turns the overlay window into an in-game HUD element: no frame, see-through outside the
-// plates, click-through, not in the taskbar, placed where the settings say (default: under League's
-// top-right score panel) at the chosen size.
-// Don't add WS_EX_NOACTIVATE: together with LAYERED + TRANSPARENT, Windows Defender's ML scan flags
-// the exe as Trojan:Win32/Bearfoos.B!ml (false positive, tested). Click-through already keeps focus on the game.
-func hudStyle(hwnd unsafe.Pointer, s Settings) {
-	h := uintptr(hwnd)
-	pSetWindowLongPtr.Call(h, ^uintptr(15), 0x80000000|0x10000000)         // GWL_STYLE = WS_POPUP | WS_VISIBLE
-	pSetWindowLongPtr.Call(h, ^uintptr(19), 0x80000|0x20|0x8|0x80)         // GWL_EXSTYLE = LAYERED | TRANSPARENT | TOPMOST | TOOLWINDOW
-	user32.NewProc("SetLayeredWindowAttributes").Call(h, hudKey, 235, 1|2) // LWA_COLORKEY | LWA_ALPHA
-	sw, _, _ := user32.NewProc("GetSystemMetrics").Call(0)                 // SM_CXSCREEN
-	sh, _, _ := user32.NewProc("GetSystemMetrics").Call(1)                 // SM_CYSCREEN
-	width, height := hudW*s.OverlayScale/100, hudH*s.OverlayScale/100
-	x, y := int(sw)-width-12, 38
-	switch s.OverlayPosition {
-	case "top-left":
-		x = 12
-	case "middle-right":
-		y = (int(sh) - height) / 2
-	case "middle-left":
-		x, y = 12, (int(sh)-height)/2
-	}
-	pSetWindowPos.Call(h, ^uintptr(0), uintptr(x), uintptr(y), uintptr(width), uintptr(height),
-		0x0010|0x0020|0x0040) // HWND_TOPMOST; SWP_NOACTIVATE | SWP_FRAMECHANGED | SWP_SHOWWINDOW
-}
-
 func main() {
-	overlay := len(os.Args) > 1 && os.Args[1] == "--overlay" // the in-game HUD window (started by watchGames / the Overlay button)
-	engine := len(os.Args) > 1 && os.Args[1] == "--engine"   // data engine for the C++ window (LoLStats.exe)
-	headless := os.Getenv("NO_BROWSER") != ""                // for testing: just serve, log the URL
-	if !overlay && !engine && !headless {
+	engine := len(os.Args) > 1 && os.Args[1] == "--engine" // data engine for the C++ window (LoLStats.exe)
+	headless := os.Getenv("NO_BROWSER") != ""              // for testing: just serve, log the URL
+	if !engine && !headless {
 		messageBox("This is LoL Stats' background engine. Open LoLStats.exe instead.")
 		return
 	}
@@ -749,11 +712,6 @@ func main() {
 	mux.HandleFunc("/api/update", handleUpdate)
 	mux.HandleFunc("/api/friends", handleFriends)
 	mux.HandleFunc("/api/phase", handlePhase)
-	mux.HandleFunc("/overlay", func(w http.ResponseWriter, r *http.Request) {
-		page, _ := webFS.ReadFile("web/overlay.html")
-		w.Header().Set("Content-Type", "text/html; charset=utf-8")
-		w.Write(page)
-	})
 
 	// Listen only on this computer, on a free port.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
@@ -763,30 +721,17 @@ func main() {
 	url := fmt.Sprintf("http://%s/", ln.Addr().String())
 	log.Printf("LoL Stats engine: %s", url)
 
+	enginePort = ln.Addr().(*net.TCPAddr).Port
 	if headless {
 		log.Fatal(http.Serve(ln, mux))
 	}
+	// The C++ window reads the port from our first stdout line and holds our stdin open;
+	// when it closes (window quit or crashed) we quit too.
 	go func() { log.Fatal(http.Serve(ln, mux)) }()
-	if engine {
-		// The C++ window reads the port from our first stdout line and holds our stdin open;
-		// when it closes (window quit or crashed) we quit too.
-		go watchGames()
-		fmt.Println(ln.Addr().(*net.TCPAddr).Port)
-		io.Copy(io.Discard, os.Stdin)
-		stopOverlay()
-		return
-	}
-
-	// The overlay: a WebView2 window styled as a see-through, click-through HUD.
-	set := loadSettings()
-	w := webview2.NewWithOptions(webview2.WebViewOptions{WindowOptions: webview2.WindowOptions{Title: "LoL Stats Live", Width: hudW, Height: hudH, IconId: 1}})
-	if w == nil {
-		os.Exit(1) // no WebView2 runtime: no overlay
-	}
-	defer w.Destroy()
-	hudStyle(w.Window(), set)
-	w.Navigate(url + fmt.Sprintf("overlay?scale=%d&augs=%t", set.OverlayScale, set.OverlayAugments))
-	w.Run()
+	go watchGames()
+	fmt.Println(enginePort)
+	io.Copy(io.Discard, os.Stdin)
+	stopOverlay()
 }
 
 // messageBox shows an error dialog; the app has no console to print to.

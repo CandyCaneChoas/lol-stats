@@ -6,6 +6,7 @@ package main
 
 import (
 	"encoding/json"
+	"errors"
 	"log"
 	"os"
 	"path/filepath"
@@ -29,6 +30,7 @@ type lpPoint struct {
 type historyFile struct {
 	Games map[string]json.RawMessage `json:"games"` // gameId -> the client's own record of that game (you only)
 	LP    []lpPoint                  `json:"lp"`
+	Teams map[string][]string        `json:"teams"` // gameId -> your teammates' Riot IDs (filled in the background)
 }
 
 var historyMu sync.Mutex
@@ -48,6 +50,9 @@ func loadHistory(puuid string) historyFile {
 	}
 	if h.Games == nil {
 		h.Games = map[string]json.RawMessage{}
+	}
+	if h.Teams == nil {
+		h.Teams = map[string][]string{}
 	}
 	return h
 }
@@ -127,7 +132,119 @@ func recordHistory(puuid string, matches, ranked json.RawMessage) json.RawMessag
 			log.Printf("  (couldn't save history: %v)", err)
 		}
 	}
-	out, _ := json.Marshal(map[string]any{"games": games, "lp": h.LP})
+	missing := 0
+	for k := range h.Games {
+		if _, ok := h.Teams[k]; !ok {
+			missing++
+		}
+	}
+	if missing > 0 {
+		go fillTeams(puuid)
+	}
+	out, _ := json.Marshal(map[string]any{"games": games, "lp": h.LP, "teams": h.Teams})
+	return out
+}
+
+var fillingTeams sync.Mutex // one background fill at a time
+
+// fillTeams looks up who was on your team for saved games that don't have it yet (the client's match
+// list only includes you), a few games at a time, and saves the result. Games the client can no longer
+// find are saved with no teammates so they aren't asked for again.
+func fillTeams(puuid string) {
+	if !fillingTeams.TryLock() {
+		return
+	}
+	defer fillingTeams.Unlock()
+	c, err := client()
+	if err != nil {
+		return
+	}
+	historyMu.Lock()
+	h := loadHistory(puuid)
+	historyMu.Unlock()
+	var todo []string
+	for k := range h.Games {
+		if _, ok := h.Teams[k]; !ok {
+			todo = append(todo, k)
+		}
+	}
+	if len(todo) > 40 { // spread a big backlog over several refreshes
+		todo = todo[:40]
+	}
+	found := map[string][]string{}
+	var mu sync.Mutex
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 3)
+	for _, k := range todo {
+		wg.Add(1)
+		go func(k string) {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			raw, err := lcuJSON(c, "/lol-match-history/v1/games/"+k)
+			var te transportErr
+			if errors.As(err, &te) {
+				return // client went away: try again later
+			}
+			mates := []string{}
+			if err == nil {
+				mates = teammates(raw, puuid)
+			}
+			mu.Lock()
+			found[k] = mates
+			mu.Unlock()
+		}(k)
+	}
+	wg.Wait()
+	if len(found) == 0 {
+		return
+	}
+	historyMu.Lock()
+	defer historyMu.Unlock()
+	h = loadHistory(puuid) // re-read: a refresh may have saved new games meanwhile
+	for k, v := range found {
+		h.Teams[k] = v
+	}
+	if err := writeFileAtomic(historyPath(puuid), h); err != nil {
+		log.Printf("  (couldn't save teammates: %v)", err)
+	}
+}
+
+// teammates returns the Riot IDs of the players on your team in one full game record.
+func teammates(raw json.RawMessage, puuid string) []string {
+	var g struct {
+		Ids []struct {
+			ID     int `json:"participantId"`
+			Player struct {
+				Puuid    string `json:"puuid"`
+				GameName string `json:"gameName"`
+				TagLine  string `json:"tagLine"`
+			} `json:"player"`
+		} `json:"participantIdentities"`
+		Ps []struct {
+			ID   int `json:"participantId"`
+			Team int `json:"teamId"`
+		} `json:"participants"`
+	}
+	out := []string{}
+	if json.Unmarshal(raw, &g) != nil {
+		return out
+	}
+	team := map[int]int{}
+	for _, p := range g.Ps {
+		team[p.ID] = p.Team
+	}
+	myTeam := -1
+	for _, p := range g.Ids {
+		if p.Player.Puuid == puuid {
+			myTeam = team[p.ID]
+		}
+	}
+	for _, p := range g.Ids {
+		if p.Player.Puuid != puuid && team[p.ID] == myTeam && p.Player.GameName != "" {
+			out = append(out, p.Player.GameName+"#"+p.Player.TagLine)
+		}
+	}
 	return out
 }
 

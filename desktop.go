@@ -10,8 +10,8 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"sync"
-	"syscall"
 	"time"
 )
 
@@ -114,6 +114,8 @@ func handleSettings(w http.ResponseWriter, r *http.Request) {
 
 // ---------- the overlay process (`LoLStats.exe --overlay`) ----------
 
+var enginePort int // our 127.0.0.1 port, passed to the overlay
+
 var (
 	overlayMu   sync.Mutex
 	overlayProc *os.Process
@@ -135,7 +137,8 @@ func startOverlay() error {
 	if err != nil {
 		return err
 	}
-	cmd := exec.Command(exe, "--overlay")
+	// The overlay is drawn by the C++ window's exe; it reads the live stats from this engine.
+	cmd := exec.Command(filepath.Join(filepath.Dir(exe), "LoLStats.exe"), "--overlay", strconv.Itoa(enginePort))
 	if err := cmd.Start(); err != nil {
 		return err
 	}
@@ -213,11 +216,3 @@ func watchGames() {
 		}
 	}
 }
-
-// ---------- Win32 calls used by the overlay window (hudStyle) ----------
-
-var (
-	user32            = syscall.NewLazyDLL("user32.dll")
-	pSetWindowPos     = user32.NewProc("SetWindowPos")
-	pSetWindowLongPtr = user32.NewProc("SetWindowLongPtrW")
-)
