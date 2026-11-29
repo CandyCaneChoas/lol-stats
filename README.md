@@ -47,7 +47,11 @@ engine does the talking to the League client:
 - **Goals**: pick a rank to reach, CS per minute, KDA or win rate and watch the progress bars;
   each report card says how that game did against them
 - **Augments** (ARAM: Mayhem, Arena): your most-picked augments with your win rate on each,
-  the augment pairs that win the most for you, and your best augment on each champion
+  the augment pairs that win the most for you, and your best augment on each champion. Next
+  to your numbers: how often **players you've met** pick each augment and how often they win
+  with it, plus the top Mayhem win rates among them. The engine builds this in the background
+  from the recent games of everyone you've played with or against (thousands of games, read
+  one player at a time from the League client, so the first pass takes about an hour)
 - **Duo partners**: the players who were on your team most often this season and how you do
   together (friends are marked). Click one to see their stats
 - **You vs them**: when you look up another player, a side-by-side comparison with your own
@@ -100,8 +104,9 @@ limit, and all effects switch off when Windows' "Animation effects" setting is o
 The **Overlay** button turns on a slim in-game HUD strip just under League's top-right score
 panel, with the numbers League's own HUD doesn't show: **CS/min, kill participation, KDA
 ratio and vision score**. In **ARAM: Mayhem** a second plate lists the three augments most
-often taken on your champion, counted from every player in your last 30 Mayhem games (or
-across all champions if your champion appeared fewer than 3 times). It updates every 2 seconds, is invisible between games, and clicks
+often taken on your champion, counted from the recent Mayhem games of every player you've met
+(or across all champions if your champion appeared fewer than 3 times). It shows pick rates
+only, never win rates. It updates every 2 seconds, is invisible between games, and clicks
 pass straight through it to the game. By default it turns itself on when a game starts and
 off when it ends; click **Overlay: On/Off** (or the tray menu) to switch it by hand. Set League
 to **Borderless** or **Windowed** in the game's video settings; a fullscreen game draws over
@@ -188,7 +193,8 @@ Yes, by design. The program:
   history) when you search for them or they're in your champ select or game — the same data
   the client's profile page shows (and that tools like Porofessor show); nothing hidden
   in-game: champ select shows only your own team, because the client hides the enemy team.
-- the Mayhem augment plate shows which augments players in your past games took. Riot
+- the Mayhem augment plate shows which augments players you've met took (pick rates only; win
+  rates stay on the dashboard, outside the game). Riot
   forbids in-game "decision aids"; whether augment pick rates count isn't spelled out, so
   turn the plate off in Settings if you'd rather not take the chance.
 

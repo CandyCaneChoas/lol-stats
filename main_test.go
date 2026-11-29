@@ -25,14 +25,14 @@ func TestBuildAugStats(t *testing.T) {
 	names := map[int]string{235: "Senna", 86: "Garen"}
 	meta := map[int]augAsset{1: {ID: 1, Name: "Deft"}, 2: {ID: 2, Name: "Sonata"}}
 	games := [][]gamePick{
-		{{235, []int{1, 2, 0, 0, 0, 0}}, {86, []int{1, 0, 0, 0, 0, 0}}, {86, []int{0, 0, 0, 0, 0, 0}}}, // last player: no augments, skipped
-		{{235, []int{1, 1, 3, 0, 0, 0}}}, // duplicate 1 counts once
+		{{235, []int{1, 2, 0, 0, 0, 0}, true}, {86, []int{1, 0, 0, 0, 0, 0}, false}, {86, []int{0, 0, 0, 0, 0, 0}, true}}, // last player: no augments, skipped
+		{{235, []int{1, 1, 3, 0, 0, 0}, true}}, // duplicate 1 counts once
 	}
 	s := buildAugStats(games, names, meta)
 	if s.Games != 2 || s.Players != 3 {
 		t.Fatalf("games/players = %d/%d, want 2/3", s.Games, s.Players)
 	}
-	if got := s.Overall[0]; got.ID != 1 || got.N != 3 || got.Pct != 100 || got.Name != "Deft" {
+	if got := s.Overall[0]; got.ID != 1 || got.N != 3 || got.Pct != 100 || got.Win != 66 || got.Name != "Deft" {
 		t.Fatalf("top overall = %+v, want Deft picked by 3/3", got)
 	}
 	senna := s.Champs["Senna"]
@@ -77,5 +77,21 @@ func TestRecordHistory(t *testing.T) {
 	}
 	if recordHistory("../evil", list(), ranked(1)) != nil {
 		t.Fatal("path-like puuid accepted")
+	}
+}
+
+func TestMetPicks(t *testing.T) {
+	var g gameRecord
+	json.Unmarshal([]byte(`{"gameId":7,"gameCreation":5,"gameMode":"KIWI",
+		"participantIdentities":[{"participantId":1,"player":{"puuid":"a"}},{"participantId":2,"player":{"puuid":"b"}}],
+		"participants":[{"participantId":1,"championId":10,"stats":{"win":true,"playerAugment1":3,"playerAugment2":3}},
+		                {"participantId":2,"championId":20,"stats":{"win":false}}]}`), &g)
+	p := g.picks("")
+	if len(p) != 1 || p["a"].C != 10 || !p["a"].W || p["a"].M != "KIWI" {
+		t.Fatalf("picks = %+v (b has no augments and must be skipped)", p)
+	}
+	s := metSummary(metFile{Picks: map[string]metPick{"7:a": p["a"], "8:a": {M: "KIWI", C: 10, A: []int{3}}}})
+	if k := s["KIWI"]; k.Players != 2 || k.Augs["3"] != (metAug{2, 1}) || k.ByChamp["10"]["3"] != (metAug{2, 1}) {
+		t.Fatalf("summary = %+v (a duplicate augment counts once)", k)
 	}
 }

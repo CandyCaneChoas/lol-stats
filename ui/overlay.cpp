@@ -167,7 +167,7 @@ int runOverlay(HINSTANCE inst, int port) {
                 dl->AddText(fValue, fValue->LegacySize, ImVec2(start + ls.x + 6 * sc, mid - vs.y / 2), col(0xf0e6d2), v[i]);
                 if (i) dl->AddLine(ImVec2(sx + 14 * sc + cell * i, mid - 8 * sc), ImVec2(sx + 14 * sc + cell * i, mid + 8 * sc), col(0x785a28));
             }
-            // augment plate (ARAM: Mayhem): most-taken augments on your champion, else across all players
+            // augment plate (ARAM: Mayhem): most-taken augments on your champion, else across all players you've met
             const json& mine = obj(obj(aug, "champs"), live.champ.c_str());
             bool useMine = num(mine, "players") >= 3;
             const json& list = useMine ? arr(mine, "top") : arr(aug, "overall");
@@ -175,7 +175,7 @@ int runOverlay(HINSTANCE inst, int port) {
                 float py = 44 * sc, ph = 80 * sc;
                 plate(dl, ImVec2(sx, py), ImVec2(ex, py + ph), 12 * sc, false);
                 std::string title = useMine ? "TOP AUGMENTS  ·  " + live.champ + "  ·  " + std::to_string((int)num(mine, "players")) + " PLAYERS"
-                                            : "TOP AUGMENTS  ·  ALL PLAYERS  ·  " + std::to_string((int)num(aug, "games")) + " GAMES";
+                                            : "TOP AUGMENTS  ·  PLAYERS YOU'VE MET  ·  " + std::to_string((int)num(aug, "players")) + " GAMES";
                 ImVec2 ts = fLabel->CalcTextSizeA(fLabel->LegacySize, FLT_MAX, 0, title.c_str());
                 dl->AddText(fLabel, fLabel->LegacySize, ImVec2((sx + ex - ts.x) / 2, py + 7 * sc), col(0xc8aa6e), title.c_str());
                 for (int i = 0; i < 3 && i < (int)list.size(); i++) {
@@ -187,7 +187,7 @@ int runOverlay(HINSTANCE inst, int port) {
                     dl->AddCircleFilled(c, r, col(0x0a0d12));
                     if (ImTextureID t = image(str(a, "icon"))) dl->AddImageRounded(t, ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, r);
                     dl->AddCircle(c, r, col(ring), 0, 1.5f);
-                    std::string pct = std::to_string((int)num(a, "pct")) + "%";
+                    std::string pct = std::to_string((int)num(a, "pct")) + "%"; // pick rate only: win rates in-game would be a decision aid
                     ImVec2 pw = fRow->CalcTextSizeA(fRow->LegacySize, FLT_MAX, 0, pct.c_str());
                     std::string name = str(a, "name");
                     if (name.empty()) name = "Augment " + std::to_string((int)num(a, "id")); // a few have no name in the client's list

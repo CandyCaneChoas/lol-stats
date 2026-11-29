@@ -281,6 +281,8 @@ func handleData(w http.ResponseWriter, r *http.Request) {
 		json.Unmarshal(result["summoner"], &me)
 		if h := recordHistory(me.Puuid, result["matches"], result["ranked"]); h != nil {
 			result["history"] = h
+			metPuuid = me.Puuid
+			go scanMet(me.Puuid)
 		}
 	}
 	json.NewEncoder(w).Encode(result)
@@ -335,6 +337,9 @@ func loadAugments(c *lcuCreds) []augAsset {
 		log.Printf("  (augment list unavailable: %v)", err)
 	} else if err := json.Unmarshal(raw, &out); err != nil {
 		log.Printf("  (augment list unreadable: %v)", err)
+	}
+	for i := range out { // a few are just spaces: blank lets the window and overlay show "Augment <id>"
+		out[i].Name = strings.TrimSpace(out[i].Name)
 	}
 	return out
 }
@@ -518,6 +523,7 @@ func handleLive(w http.ResponseWriter, r *http.Request) {
 type gamePick struct {
 	ChampionID int
 	Augments   []int
+	Win        bool
 }
 
 type augCount struct {
@@ -527,6 +533,7 @@ type augCount struct {
 	Rarity string `json:"rarity"`
 	N      int    `json:"n"`   // players who took it
 	Pct    int    `json:"pct"` // of all players counted (or of this champion's players)
+	Win    int    `json:"win"` // % of those players who won
 }
 
 type champAugs struct {
@@ -542,7 +549,7 @@ type augStats struct {
 }
 
 // topAugments ranks augments by how many of `of` players took them (ties: lower id first, for stable output).
-func topAugments(counts map[int]int, of, n int, meta map[int]augAsset) []augCount {
+func topAugments(counts, wins map[int]int, of, n int, meta map[int]augAsset) []augCount {
 	ids := make([]int, 0, len(counts))
 	for id := range counts {
 		ids = append(ids, id)
@@ -559,7 +566,7 @@ func topAugments(counts map[int]int, of, n int, meta map[int]augAsset) []augCoun
 	out := make([]augCount, 0, len(ids))
 	for _, id := range ids {
 		a := meta[id]
-		out = append(out, augCount{id, a.Name, a.Icon, a.Rarity, counts[id], 100 * counts[id] / max(of, 1)})
+		out = append(out, augCount{id, a.Name, a.Icon, a.Rarity, counts[id], 100 * counts[id] / max(of, 1), 100 * wins[id] / max(counts[id], 1)})
 	}
 	return out
 }
@@ -568,6 +575,7 @@ func topAugments(counts map[int]int, of, n int, meta map[int]augAsset) []augCoun
 // Players with no augments (other modes, remakes) are skipped; an augment counts once per player.
 func buildAugStats(games [][]gamePick, names map[int]string, meta map[int]augAsset) augStats {
 	overall, byChamp, champPlayers, players := map[int]int{}, map[int]map[int]int{}, map[int]int{}, 0
+	overallW, byChampW := map[int]int{}, map[int]map[int]int{}
 	for _, g := range games {
 		for _, p := range g {
 			seen := map[int]bool{}
@@ -579,19 +587,23 @@ func buildAugStats(games [][]gamePick, names map[int]string, meta map[int]augAss
 					players++
 					champPlayers[p.ChampionID]++
 					if byChamp[p.ChampionID] == nil {
-						byChamp[p.ChampionID] = map[int]int{}
+						byChamp[p.ChampionID], byChampW[p.ChampionID] = map[int]int{}, map[int]int{}
 					}
 				}
 				seen[a] = true
 				overall[a]++
 				byChamp[p.ChampionID][a]++
+				if p.Win {
+					overallW[a]++
+					byChampW[p.ChampionID][a]++
+				}
 			}
 		}
 	}
-	s := augStats{Games: len(games), Players: players, Overall: topAugments(overall, players, 6, meta), Champs: map[string]champAugs{}}
+	s := augStats{Games: len(games), Players: players, Overall: topAugments(overall, overallW, players, 6, meta), Champs: map[string]champAugs{}}
 	for id, counts := range byChamp {
 		if name := names[id]; name != "" {
-			s.Champs[name] = champAugs{champPlayers[id], topAugments(counts, champPlayers[id], 4, meta)}
+			s.Champs[name] = champAugs{champPlayers[id], topAugments(counts, byChampW[id], champPlayers[id], 4, meta)}
 		}
 	}
 	return s
@@ -601,10 +613,10 @@ var (
 	augStatsMu   sync.Mutex
 	augStatsJSON []byte
 	augStatsAt   time.Time
-	gamePicks    = map[int64][]gamePick{} // finished games never change, so each is fetched once
 )
 
-// handleAugStats serves augment pick rates from your recent ARAM: Mayhem games (all 10 players per game).
+// handleAugStats serves augment pick and win rates for the overlay, from the ARAM: Mayhem games of
+// everyone you've met (see met.go).
 func handleAugStats(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	augStatsMu.Lock()
@@ -618,58 +630,10 @@ func handleAugStats(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, 503, err.Error())
 		return
 	}
-	raw, err := lcuJSON(c, endpoints["matches"])
-	if err != nil {
-		writeJSONError(w, 502, err.Error())
+	games := metGames("KIWI") // KIWI = ARAM: Mayhem; filled in the background by scanMet (met.go)
+	if len(games) == 0 {
+		writeJSONError(w, 503, "Still reading the games of players you've met")
 		return
-	}
-	var list struct {
-		Games struct {
-			Games []struct {
-				GameID   int64  `json:"gameId"`
-				GameMode string `json:"gameMode"`
-			} `json:"games"`
-		} `json:"games"`
-	}
-	if err := json.Unmarshal(raw, &list); err != nil {
-		writeJSONError(w, 502, "match history unreadable")
-		return
-	}
-	var games [][]gamePick
-	for _, g := range list.Games.Games {
-		if g.GameMode != "KIWI" || len(games) == 30 { // KIWI = ARAM: Mayhem
-			continue
-		}
-		picks, ok := gamePicks[g.GameID]
-		if !ok {
-			graw, err := lcuJSON(c, fmt.Sprintf("/lol-match-history/v1/games/%d", g.GameID))
-			if err != nil {
-				log.Printf("  (skipped game %d: %v)", g.GameID, err)
-				continue
-			}
-			var rec struct {
-				Participants []struct {
-					ChampionID int `json:"championId"`
-					Stats      struct {
-						A1 int `json:"playerAugment1"`
-						A2 int `json:"playerAugment2"`
-						A3 int `json:"playerAugment3"`
-						A4 int `json:"playerAugment4"`
-						A5 int `json:"playerAugment5"`
-						A6 int `json:"playerAugment6"`
-					} `json:"stats"`
-				} `json:"participants"`
-			}
-			if err := json.Unmarshal(graw, &rec); err != nil {
-				continue
-			}
-			for _, p := range rec.Participants {
-				s := p.Stats
-				picks = append(picks, gamePick{p.ChampionID, []int{s.A1, s.A2, s.A3, s.A4, s.A5, s.A6}})
-			}
-			gamePicks[g.GameID] = picks
-		}
-		games = append(games, picks)
 	}
 	names := map[int]string{}
 	var summary []struct {
@@ -706,6 +670,7 @@ func main() {
 	mux.HandleFunc("/asset/", handleAsset)
 	mux.HandleFunc("/api/live", handleLive)
 	mux.HandleFunc("/api/augstats", handleAugStats)
+	mux.HandleFunc("/api/met", handleMet)
 	mux.HandleFunc("/api/overlay", handleOverlay)
 	mux.HandleFunc("/api/settings", handleSettings)
 	mux.HandleFunc("/api/scout", handleScout)

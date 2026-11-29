@@ -142,6 +142,7 @@ static std::unordered_map<int, std::shared_ptr<Pending>> champReq;
 static std::unordered_map<int, json> champData;  // full champion details (bio, abilities, skins)
 
 static json friendsData;                         // /api/friends
+static json metData;                             // /api/met: augment picks of the players you've met
 static std::string phase;                        // the client's gameflow phase, polled every second
 static bool reportPending = false;               // a game just ended: show its report card once it's in the history
 static double reportUntil = 0;
@@ -308,8 +309,14 @@ static void poll() {
         if (t > reportUntil) reportPending = false;
         else nextLoad = std::min(nextLoad, std::max(t, updatedAt + 15));
     }
-    static std::shared_ptr<Pending> phaseReq, friendsReq;
-    static double nextPhase = 0, nextFriends = 0;
+    static std::shared_ptr<Pending> phaseReq, friendsReq, metReq;
+    static double nextPhase = 0, nextFriends = 0, nextMet = 0;
+    if (!metReq && t >= nextMet && !D.is_null()) metReq = fetch("/api/met");
+    if (metReq && metReq->ready()) {
+        json m = metReq->resp.data();
+        if (m.is_object() && m.contains("modes")) metData = m;
+        metReq.reset(), nextMet = t + 60;
+    }
     if (!phaseReq && t >= nextPhase) phaseReq = fetch("/api/phase");
     if (phaseReq && phaseReq->ready()) {
         std::string ph = str(phaseReq->resp.data(), "phase");
@@ -2167,7 +2174,25 @@ static void augmentSection() {
         }
     }
     if (games < 3) return;
-    heading("Augments", std::to_string(games) + " of your games with augments  ·  your own picks and results");
+    // the players you've met: for each augment, the game mode it was picked most in
+    struct M { int n = 0, w = 0, of = 0; };
+    auto met = [](int id) {
+        M best;
+        for (auto& [mode, mm] : obj(metData, "modes").items()) {
+            const json& a = obj(obj(mm, "augs"), std::to_string(id).c_str());
+            if ((int)num(a, "n") > best.n) best = {(int)num(a, "n"), (int)num(a, "w"), (int)num(mm, "players")};
+        }
+        return best;
+    };
+    int metPlayers = (int)num(metData, "players"), metRead = (int)num(metData, "read");
+    std::string sub = std::to_string(games) + " of your games with augments";
+    if (metRead > 0) {
+        int picks = 0;
+        for (auto& [mode, mm] : obj(metData, "modes").items()) picks += (int)num(mm, "players");
+        sub += "  ·  Met: " + fmtInt(picks) + " games of " + fmtInt(metRead) + " players you've played with or against";
+        if (metRead < metPlayers && truthy(metData, "scanning")) sub += " (reading " + std::to_string(metRead) + "/" + std::to_string(metPlayers) + ")";
+    } else if (metPlayers > 0) sub += "  ·  reading the games of " + std::to_string(metPlayers) + " players you've met...";
+    heading("Augments", sub);
     float gap = ImGui::GetStyle().ItemSpacing.x, lw = pageW * 0.5f - gap / 2;
     auto augName = [](int id) { auto it = augs.find(id); return it == augs.end() || it->second.name.empty() ? "Augment " + std::to_string(id) : it->second.name; };
     auto augCol = [](int id) { auto it = augs.find(id); return it == augs.end() ? TEXT : rarityColor(it->second.rarity); };
@@ -2177,10 +2202,12 @@ static void augmentSection() {
     if (list.size() > 10) list.resize(10);
     if (beginPanel("augs1", lw)) {
         heading("Your most picked");
-        if (ImGui::BeginTable("au", 3, ImGuiTableFlags_SizingFixedFit)) {
+        bool showMet = metRead > 0;
+        if (ImGui::BeginTable("au", showMet ? 5 : 3, ImGuiTableFlags_SizingFixedFit)) {
             ImGui::TableSetupColumn("Augment", ImGuiTableColumnFlags_WidthStretch);
             ImGui::TableSetupColumn("Games");
-            ImGui::TableSetupColumn("Win rate");
+            ImGui::TableSetupColumn("Your win");
+            if (showMet) ImGui::TableSetupColumn("Met pick"), ImGui::TableSetupColumn("Met win");
             ImGui::TableHeadersRow();
             for (auto& [id, a] : list) {
                 ImGui::TableNextRow();
@@ -2193,6 +2220,17 @@ static void augmentSection() {
                 ImGui::TableNextColumn(); ImGui::Text("%d", a.n);
                 ImGui::TableNextColumn(); textCol(a.w * 2 >= a.n ? WIN : LOSS, std::to_string(pct(a.w, a.n)) + "%");
                 bar(a.w / (float)a.n * intro(0.4f), 60, 4, a.w * 2 >= a.n ? WIN : LOSS);
+                if (showMet) {
+                    M m = met(id);
+                    ImGui::TableNextColumn();
+                    if (m.n) { ImGui::Text("%d%%", pct(m.n, m.of)); tip(fmtInt(m.n) + " of " + fmtInt(m.of) + " games by players you've met"); }
+                    else muted("-");
+                    ImGui::TableNextColumn();
+                    if (m.n >= 5) {
+                        textCol(m.w * 2 >= m.n ? WIN : LOSS, std::to_string(pct(m.w, m.n)) + "%");
+                        tip(fmtInt(m.w) + " wins in " + fmtInt(m.n) + " games");
+                    } else muted("-");
+                }
             }
             ImGui::EndTable();
         }
@@ -2246,6 +2284,30 @@ static void augmentSection() {
             ImGui::SameLine();
             muted("%d games  ·  %d%%", ba.n, pct(ba.w, ba.n));
             ImGui::PopID();
+        }
+        // the augments that win most for everyone you've met (ARAM: Mayhem, 50+ picks so luck evens out)
+        std::vector<std::pair<double, int>> top;
+        const json& kiwi = obj(obj(metData, "modes"), "KIWI");
+        for (auto& [k, a] : obj(kiwi, "augs").items())
+            if (num(a, "n") >= 50) top.push_back({num(a, "w") / num(a, "n"), std::atoi(k.c_str())});
+        std::sort(top.rbegin(), top.rend());
+        if (!top.empty()) {
+            ImGui::Spacing();
+            heading("Top win rates in Mayhem", "players you've met, augments picked 50+ times");
+            for (size_t i = 0; i < top.size() && i < 5; i++) {
+                int id = top[i].second;
+                const json& a = obj(obj(kiwi, "augs"), std::to_string(id).c_str());
+                M m{(int)num(a, "n"), (int)num(a, "w")};
+                ImGui::PushID(id + 900000);
+                augIcon(id, 22);
+                ImGui::SameLine();
+                textCol(augCol(id), augName(id));
+                ImGui::SameLine();
+                muted("%s games  ·", fmtInt(m.n).c_str());
+                ImGui::SameLine();
+                textCol(WIN, std::to_string(pct(m.w, m.n)) + "%");
+                ImGui::PopID();
+            }
         }
     }
     endPanel();
