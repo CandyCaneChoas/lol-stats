@@ -211,6 +211,7 @@ static Row makeRow(const json& g) {
         r.gameId = (long long)num(g, "gameId");
         r.champ = (int)num(r.p, "championId");
         r.win = truthy(r.st, "win");
+        if (int place = (int)num(r.st, "subteamPlacement")) r.win = place <= 4; // Arena: top 4 of 8 counts as a win
         double dur = num(g, "gameDuration");
         r.remake = dur < 300;
         r.k = (int)num(r.st, "kills"), r.de = (int)num(r.st, "deaths"), r.a = (int)num(r.st, "assists");
@@ -539,6 +540,14 @@ static void augIcon(int id, float size) {
     ImGui::GetWindowDrawList()->AddCircle(ImVec2(p.x + size / 2, p.y + size / 2), size / 2, U(ring), 0, 1.5f);
     tip(it == augs.end() || it->second.name.empty() ? "Augment " + std::to_string(id) : it->second.name);
 }
+static std::string augName(int id) { auto it = augs.find(id); return it == augs.end() || it->second.name.empty() ? "Augment " + std::to_string(id) : it->second.name; }
+static ImVec4 augCol(int id) { auto it = augs.find(id); return it == augs.end() ? TEXT : rarityColor(it->second.rarity); }
+static int openAug = 0; // the augment page being shown, or 0
+static void augLink(int id) { // an augment's name that opens its page
+    textCol(augCol(id), augName(id));
+    if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+    if (ImGui::IsItemClicked()) openAug = id, openMastery = json(); // one page at a time
+}
 
 // ---------- background ----------
 
@@ -697,7 +706,7 @@ static void header() {
     }
     ImGui::SameLine();
     if (ImGui::Button("Share") && !D.is_null()) shareOpen = true, g_capture.done = false;
-    tip("Share card", "A picture of your rank, season and best champions to paste into Discord.");
+    tip("Share and export", "Pictures of your season or your week to paste into Discord, and a spreadsheet of every saved game.");
     ImGui::SameLine();
     if (ImGui::Button("Settings")) settingsOpen = true;
 }
@@ -1431,6 +1440,35 @@ static void championPage() {
             }
         }
 
+        { // best augments on this champion among the players you've met (the mode it's played most in)
+            const json* best = nullptr;
+            int games = 0;
+            std::string cid = std::to_string(id);
+            for (auto& [mode, mm] : obj(metData, "modes").items())
+                if (int n = (int)num(obj(mm, "champs"), cid.c_str()); n > games) games = n, best = &mm;
+            if (best && games >= 5) {
+                std::vector<std::tuple<double, int, int, int>> list; // win rate, id, picks, wins
+                for (auto& [k, a] : obj(obj(*best, "byChamp"), cid.c_str()).items())
+                    if (num(a, "n") >= 3) list.push_back({num(a, "w") / num(a, "n"), std::atoi(k.c_str()), (int)num(a, "n"), (int)num(a, "w")});
+                std::sort(list.rbegin(), list.rend());
+                ImGui::Spacing();
+                heading(("Best augments on " + name).c_str(), fmtInt(games) + " games by players you've met  ·  taken 3+ times  ·  click one for details");
+                for (size_t i = 0; i < list.size() && i < 6; i++) {
+                    auto [rate, aid, n, wn] = list[i];
+                    ImGui::PushID(aid);
+                    augIcon(aid, 22);
+                    ImGui::SameLine();
+                    augLink(aid);
+                    ImGui::SameLine();
+                    muted("%d games  ·  picked by %d%%  ·", n, pct(n, games));
+                    ImGui::SameLine();
+                    textCol(wn * 2 >= n ? WIN : LOSS, std::to_string(pct(wn, n)) + "% win");
+                    ImGui::PopID();
+                }
+                if (list.empty()) muted("Not enough games yet: augments show up once taken 3 times on this champion.");
+            }
+        }
+
         ImGui::Spacing();
         heading("About");
         if (!c) muted("Loading champion details...");
@@ -1469,7 +1507,7 @@ static void championPage() {
                 ImGui::Spacing();
             };
             if (c->contains("passive")) ability((*c)["passive"], "P");
-            for (const json& s : c->value("spells", json::array())) { std::string k = str(s, "spellKey"); for (auto& ch : k) ch = (char)toupper((unsigned char)ch); ability(s, k); }
+            for (const json& s : arr(*c, "spells")) { std::string k = str(s, "spellKey"); for (auto& ch : k) ch = (char)toupper((unsigned char)ch); ability(s, k); }
         }
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) keep = false;
         ImGui::EndPopup();
@@ -1537,6 +1575,55 @@ static void scoutSection() {
                 ImGui::PopID();
             }
             ImGui::EndChild();
+        }
+        // champ select helper: your record on the champion you're hovering or locked, and its best augments
+        int mine = 0;
+        for (const json& p : teams[0]) if (truthy(p, "me")) mine = (int)num(p, "champion");
+        if (phase == "ChampSelect" && mine) {
+            ImGui::Spacing();
+            ImGui::Separator();
+            imageBox(champIcon(mine), 30, 6);
+            ImGui::SameLine();
+            ImGui::BeginGroup();
+            ImGui::PushFont(fBold); ImGui::TextUnformatted(("You on " + champName(mine)).c_str()); ImGui::PopFont();
+            int n = 0, w = 0; double K = 0, De = 0, A = 0;
+            for (const Row& r : season.empty() ? real : season) if (r.champ == mine) n++, w += r.win, K += r.k, De += r.de, A += r.a;
+            if (!n) muted("No saved games on this champion yet.");
+            else {
+                ImGui::Text("%d games  ·", n);
+                ImGui::SameLine();
+                textCol(w * 2 >= n ? WIN : LOSS, std::to_string(pct(w, n)) + "% win");
+                ImGui::SameLine();
+                muted("·  %.2f KDA", (K + A) / std::max(De, 1.0));
+            }
+            ImGui::EndGroup();
+            // best augments on it among the players you've met, in the mode it's played most
+            const json* best = nullptr;
+            int games = 0;
+            std::string cid = std::to_string(mine);
+            for (auto& [mode, mm] : obj(metData, "modes").items())
+                if (int g = (int)num(obj(mm, "champs"), cid.c_str()); g > games) games = g, best = &mm;
+            std::vector<std::tuple<double, int, int>> list;
+            if (best) for (auto& [k, a] : obj(obj(*best, "byChamp"), cid.c_str()).items())
+                if (num(a, "n") >= 3) list.push_back({num(a, "w") / num(a, "n"), std::atoi(k.c_str()), (int)num(a, "n")});
+            std::sort(list.rbegin(), list.rend());
+            if (!list.empty()) {
+                ImGui::SameLine(ImGui::GetContentRegionAvail().x * 0.45f);
+                ImGui::BeginGroup();
+                muted("Best augments for players you've met (%d games)", games);
+                for (size_t i = 0; i < list.size() && i < 3; i++) {
+                    auto [rate, aid, cn] = list[i];
+                    if (i) ImGui::SameLine(0, 14);
+                    ImGui::PushID(aid);
+                    augIcon(aid, 20);
+                    ImGui::SameLine(0, 4);
+                    augLink(aid);
+                    ImGui::SameLine(0, 4);
+                    textCol(rate >= 0.5 ? WIN : LOSS, std::to_string((int)std::lround(rate * 100)) + "%");
+                    ImGui::PopID();
+                }
+                ImGui::EndGroup();
+            }
         }
     }
     endPanel();
@@ -1948,6 +2035,156 @@ static void drawShareCard(ImVec2 o, float W, float H) {
     dl->AddText(ImVec2(b.x - fs.x - 24, b.y - 38), U(TEXT, 0.75f), foot.c_str());
 }
 
+// ---------- weekly recap: the last 7 days against the 7 before ----------
+
+struct Week { int n = 0, w = 0; double K = 0, De = 0, A = 0, cs = 0, mins = 0; std::map<int, std::pair<int, int>> champs; std::vector<const Row*> games; };
+static Week weekOf(double from, double to) {
+    Week x;
+    for (const Row& r : season.empty() ? real : season) {
+        if (r.created < from || r.created >= to) continue;
+        x.n++, x.w += r.win, x.K += r.k, x.De += r.de, x.A += r.a, x.cs += r.cs, x.mins += r.mins;
+        x.champs[r.champ].first++, x.champs[r.champ].second += r.win;
+        x.games.push_back(&r);
+    }
+    return x;
+}
+
+static void drawRecapCard(ImVec2 o, float W, float H) {
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 b(o.x + W, o.y + H);
+    double nowMs = (double)time(nullptr) * 1000, day = 86400000.0;
+    Week cur = weekOf(nowMs - 7 * day, nowMs + day), prev = weekOf(nowMs - 14 * day, nowMs - 7 * day);
+    int bestChamp = 0, bn = 0, bw = 0;
+    for (auto& [c, nw] : cur.champs) // best champion: 2+ games, highest win rate, then most games
+        if (nw.first >= 2 && (!bestChamp || nw.second * bn > bw * nw.first || (nw.second * bn == bw * nw.first && nw.first > bn))) bestChamp = c, bn = nw.first, bw = nw.second;
+    if (!bestChamp) for (auto& [c, nw] : cur.champs) if (nw.first > bn) bestChamp = c, bn = nw.first, bw = nw.second;
+
+    dl->AddRectFilled(o, b, U(T().bottom), 18);
+    if (bestChamp) artFill(dl, champArt(bestChamp, "uncenteredSplashPath"), ImVec2(o.x + W * 0.35f, o.y), b, 0.55f, 18);
+    dl->AddRectFilledMultiColor(ImVec2(o.x + W * 0.35f, o.y), b, U(T().bottom), U(T().bottom, 0.15f), U(T().bottom, 0.15f), U(T().bottom));
+    dl->AddRect(o, b, U(T().accent, 0.8f), 18, 0, 2.f);
+
+    std::string name = str(obj(D, "summoner"), "gameName", "Summoner");
+    dl->AddText(fBold, fBold->LegacySize, ImVec2(o.x + 40, o.y + 30), U(T().accent), "WEEKLY RECAP");
+    dl->AddText(fHuge, 44, ImVec2(o.x + 40, o.y + 52), U(TEXT), (name + "'s week").c_str());
+    dl->AddText(ImVec2(o.x + 42, o.y + 104), U(MUTED), (dateText(nowMs - 6 * day, "%b %d") + " - " + dateText(nowMs, "%b %d, %Y")).c_str());
+
+    if (!cur.n) {
+        dl->AddText(fBig, 26, ImVec2(o.x + 40, o.y + 200), U(MUTED), "No games in the last 7 days.");
+        return;
+    }
+    // LP change in Solo/Duo across the week, from the saved snapshots
+    std::string lpText = "-";
+    const json *first = nullptr, *last = nullptr;
+    for (const json& p : lpHistory) {
+        if (str(p, "queue") != "RANKED_SOLO_5x5") continue;
+        if (num(p, "t") < nowMs - 7 * day) first = &p; // the last snapshot before the week starts
+        else { if (!first) first = &p; last = &p; }
+    }
+    if (first && last && first != last) { int d = rankValue(*last) - rankValue(*first); lpText = (d > 0 ? "+" : "") + std::to_string(d); }
+    char kda[16], cpm[16], hrs[16];
+    snprintf(kda, sizeof kda, "%.2f", (cur.K + cur.A) / std::max(cur.De, 1.0));
+    snprintf(cpm, sizeof cpm, "%.1f", cur.cs / std::max(cur.mins, 1.0));
+    snprintf(hrs, sizeof hrs, "%dh %02dm", (int)cur.mins / 60, (int)cur.mins % 60);
+    std::pair<std::string, std::string> nums[] = {{std::to_string(cur.w) + "W " + std::to_string(cur.n - cur.w) + "L", std::to_string(pct(cur.w, cur.n)) + "% win rate"},
+                                                  {lpText, "Solo/Duo LP"}, {kda, "KDA"}, {hrs, "played"}};
+    for (int i = 0; i < 4; i++) {
+        ImVec2 p(o.x + 40 + i * 150, o.y + 150);
+        dl->AddRectFilled(p, ImVec2(p.x + 138, p.y + 78), U(P(0.55f)), 10);
+        dl->AddRect(p, ImVec2(p.x + 138, p.y + 78), U(T().accent, 0.4f), 10);
+        ImVec4 c = i == 0 ? (cur.w * 2 >= cur.n ? WIN : LOSS) : i == 1 && lpText != "-" ? (lpText[0] == '-' ? LOSS : WIN) : TEXT;
+        dl->AddText(fBig, 30, ImVec2(p.x + 14, p.y + 8), U(c), nums[i].first.c_str());
+        dl->AddText(ImVec2(p.x + 14, p.y + 48), U(MUTED), nums[i].second.c_str());
+    }
+    // best champion
+    dl->AddText(fBold, fBold->LegacySize, ImVec2(o.x + 40, o.y + 252), U(T().accent), "CHAMPION OF THE WEEK");
+    if (ImTextureID t = image(champIcon(bestChamp))) dl->AddImageRounded(t, ImVec2(o.x + 40, o.y + 280), ImVec2(o.x + 96, o.y + 336), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 10);
+    dl->AddText(fBold, fBold->LegacySize, ImVec2(o.x + 106, o.y + 286), U(TEXT), champName(bestChamp).c_str());
+    dl->AddText(ImVec2(o.x + 106, o.y + 310), U(MUTED), (std::to_string(bn) + " games  ·  " + std::to_string(pct(bw, bn)) + "% win rate").c_str());
+    // most improved stat against the week before (needs 3+ games in both)
+    std::string improved = "Play 3+ games two weeks running to see what improved.";
+    if (prev.n >= 3 && cur.n >= 3) {
+        struct S { const char* name; double now, before; const char* fmt; };
+        S st[] = {{"KDA", (cur.K + cur.A) / std::max(cur.De, 1.0), (prev.K + prev.A) / std::max(prev.De, 1.0), "%.2f"},
+                  {"CS/min", cur.cs / std::max(cur.mins, 1.0), prev.cs / std::max(prev.mins, 1.0), "%.1f"},
+                  {"Win rate", 100.0 * cur.w / cur.n, 100.0 * prev.w / prev.n, "%.0f%%"},
+                  {"Deaths per game", -cur.De / cur.n, -prev.De / prev.n, "%.1f"}};
+        const S* best = nullptr;
+        double gain = 0.02; // at least +2% to count as improved
+        for (const S& x : st) if (x.before != 0 && (x.now - x.before) / std::fabs(x.before) > gain) gain = (x.now - x.before) / std::fabs(x.before), best = &x;
+        if (best) {
+            char a[16], c[16];
+            bool neg = !strcmp(best->name, "Deaths per game"); // stored negative so fewer deaths count as better
+            snprintf(a, sizeof a, best->fmt, neg ? -best->before : best->before), snprintf(c, sizeof c, best->fmt, neg ? -best->now : best->now);
+            improved = std::string(best->name) + ": " + a + " -> " + c + " (+" + std::to_string((int)std::lround(gain * 100)) + "%)";
+        } else improved = "Steady week: no stat moved up more than 2%.";
+    }
+    dl->AddText(fBold, fBold->LegacySize, ImVec2(o.x + 340, o.y + 252), U(T().accent), "MOST IMPROVED");
+    ImGui::PushClipRect(ImVec2(o.x + 340, o.y + 280), ImVec2(b.x - 30, o.y + 340), true);
+    dl->AddText(fBold, fBold->LegacySize, ImVec2(o.x + 340, o.y + 288), U(TEXT), improved.c_str());
+    dl->AddText(ImVec2(o.x + 340, o.y + 312), U(MUTED), ("vs the 7 days before (" + std::to_string(prev.n) + " games)").c_str());
+    ImGui::PopClipRect();
+    // the week's games, oldest to newest
+    int k = 0;
+    for (auto it = cur.games.rbegin(); it != cur.games.rend() && k < 40; ++it, ++k) {
+        ImVec2 p(o.x + 40 + k * 16, o.y + H - 52);
+        dl->AddRectFilled(p, ImVec2(p.x + 12, p.y + 22), U((*it)->win ? WIN : LOSS), 3);
+    }
+    std::string foot = "LoL Stats by CandyCaneChaos";
+    ImVec2 fs = ImGui::CalcTextSize(foot.c_str());
+    dl->AddText(ImVec2(b.x - fs.x - 24, b.y - 38), U(TEXT, 0.75f), foot.c_str());
+}
+
+// ---------- CSV export of every saved game ----------
+
+static std::string exportCsv() { // returns the file's path, or an error starting with "Couldn't"
+    std::wstring dir;
+    PWSTR docs = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs))) dir = std::wstring(docs) + L"\\LoL Stats";
+    CoTaskMemFree(docs);
+    if (dir.empty()) return "Couldn't find your Documents folder.";
+    CreateDirectoryW(dir.c_str(), nullptr);
+    std::string nm = str(obj(D, "summoner"), "gameName", "player"), safe;
+    for (char ch : nm) safe += (isalnum((unsigned char)ch) || (unsigned char)ch >= 0x80) ? ch : '-';
+    std::string file = "LoLStats-" + safe + "-" + dateText((double)time(nullptr) * 1000, "%Y%m%d") + ".csv";
+    std::wstring wfile(MultiByteToWideChar(CP_UTF8, 0, file.c_str(), -1, nullptr, 0), 0);
+    MultiByteToWideChar(CP_UTF8, 0, file.c_str(), -1, wfile.data(), (int)wfile.size());
+    std::wstring path = dir + L"\\" + wfile.c_str();
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) return "Couldn't write the file (is it open in Excel?).";
+    auto cell = [](std::string v) { // quote every cell; double any quotes inside
+        std::string o = "\"";
+        for (char ch : v) o += ch == '"' ? std::string("\"\"") : std::string(1, ch);
+        return o + "\"";
+    };
+    fputs("\xEF\xBB\xBF", f); // UTF-8 marker so Excel shows names in any script correctly
+    fputs("Date,Mode,Champion,Result,Kills,Deaths,Assists,CS,Minutes,Damage,Gold,Vision,Role,Augments\r\n", f);
+    for (const Row& r : season.empty() ? real : season) {
+        std::string augList;
+        for (int a : augIds(r.st)) augList += (augList.empty() ? "" : "; ") + augName(a);
+        char nums[160];
+        snprintf(nums, sizeof nums, "%d,%d,%d,%d,%.1f,%.0f,%.0f,%d", r.k, r.de, r.a, r.cs, r.mins, r.dmg, r.gold, r.vision);
+        std::string line = cell(dateText(r.created, "%Y-%m-%d %H:%M")) + "," + cell(r.queue) + "," + cell(champName(r.champ)) + "," + cell(r.win ? "Win" : "Loss") + "," + nums + "," + cell(r.role) + "," + cell(augList) + "\r\n";
+        fputs(line.c_str(), f);
+    }
+    bool ok = !ferror(f);
+    fclose(f);
+    if (!ok) return "Couldn't write the file.";
+    std::string out(WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, nullptr, 0, nullptr, nullptr), 0);
+    WideCharToMultiByte(CP_UTF8, 0, path.c_str(), -1, out.data(), (int)out.size(), nullptr, nullptr);
+    return out.c_str();
+}
+
+static void showInFolder(const std::string& path) {
+    runInBackground([path] {
+        std::wstring w(MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0), 0);
+        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), (int)w.size());
+        ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + std::wstring(w.c_str()) + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
+    });
+}
+
+static int shareKind = 0; // 0 = season card, 1 = weekly recap
+
 static void shareCardWindow() {
     if (!shareOpen) return;
     ImGui::OpenPopup("share");
@@ -1956,9 +2193,22 @@ static void shareCardWindow() {
     ImGui::SetNextWindowPos(ImVec2(ds.x / 2, ds.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     ImGui::PushStyleColor(ImGuiCol_PopupBg, U(rgb(0x0b1220), 0.98f));
     if (ImGui::BeginPopupModal("share", &shareOpen, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_AlwaysAutoResize)) {
-        heading("Share card", "saved as a picture and copied, ready to paste into Discord");
+        heading("Share", "saved as a picture and copied, ready to paste into Discord");
+        if (button("Season card", shareKind == 0)) shareKind = 0, g_capture.done = false;
+        ImGui::SameLine();
+        if (button("Weekly recap", shareKind == 1)) shareKind = 1, g_capture.done = false;
+        ImGui::SameLine(0, 24);
+        static std::string csvResult;
+        if (ImGui::Button(staticLoaded ? "Export all games (CSV)" : "Loading names...") && staticLoaded) csvResult = exportCsv(); // names first, so augments export by name
+        tip("Export to a spreadsheet", "Every game LoL Stats has saved, one row each, to Documents\\LoL Stats. Opens in Excel or Google Sheets.");
+        if (!csvResult.empty()) {
+            ImGui::SameLine();
+            bool bad = csvResult.rfind("Couldn't", 0) == 0;
+            textCol(bad ? LOSS : WIN, bad ? csvResult : "Saved.");
+            if (!bad) { ImGui::SameLine(); if (ImGui::SmallButton("Show file")) showInFolder(csvResult); }
+        }
         ImVec2 o = ImGui::GetCursorScreenPos();
-        drawShareCard(o, W, H);
+        if (shareKind == 1) drawRecapCard(o, W, H); else drawShareCard(o, W, H);
         ImGui::Dummy(ImVec2(W, H));
         const char* view = getenv("LOLSTATS_SHOT_VIEW"); // testing: save once the art has loaded
         bool autoSave = view && !strcmp(view, "sharesave") && !g_capture.done && !g_capture.pending && now() - renderAt > 8;
@@ -1967,7 +2217,7 @@ static void shareCardWindow() {
             for (char ch : nm) safe += (isalnum((unsigned char)ch) || (unsigned char)ch >= 0x80) ? ch : '-';
             g_capture = Capture{};
             g_capture.pending = true, g_capture.x0 = o.x, g_capture.y0 = o.y, g_capture.x1 = o.x + W, g_capture.y1 = o.y + H;
-            g_capture.name = "LoLStats-" + safe + "-" + dateText((double)time(nullptr) * 1000, "%Y%m%d-%H%M%S");
+            g_capture.name = std::string(shareKind ? "LoLStats-week-" : "LoLStats-") + safe + "-" + dateText((double)time(nullptr) * 1000, "%Y%m%d-%H%M%S");
         }
         ImGui::SameLine();
         if (ImGui::Button("Close") || ImGui::IsKeyPressed(ImGuiKey_Escape)) shareOpen = false;
@@ -1977,14 +2227,7 @@ static void shareCardWindow() {
             if (g_capture.ok) {
                 textCol(WIN, "Saved and copied.");
                 ImGui::SameLine();
-                if (ImGui::SmallButton("Show in folder")) {
-                    std::string path = g_capture.result;
-                    runInBackground([path] {
-                        std::wstring w(MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, nullptr, 0), 0);
-                        MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), (int)w.size());
-                        ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + std::wstring(w.c_str()) + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
-                    });
-                }
+                if (ImGui::SmallButton("Show in folder")) showInFolder(g_capture.result);
             } else {
                 textCol(LOSS, g_capture.result);
             }
@@ -2194,8 +2437,6 @@ static void augmentSection() {
     } else if (metPlayers > 0) sub += "  ·  reading the games of " + std::to_string(metPlayers) + " players you've met...";
     heading("Augments", sub);
     float gap = ImGui::GetStyle().ItemSpacing.x, lw = pageW * 0.5f - gap / 2;
-    auto augName = [](int id) { auto it = augs.find(id); return it == augs.end() || it->second.name.empty() ? "Augment " + std::to_string(id) : it->second.name; };
-    auto augCol = [](int id) { auto it = augs.find(id); return it == augs.end() ? TEXT : rarityColor(it->second.rarity); };
 
     std::vector<std::pair<int, A>> list(one.begin(), one.end());
     std::sort(list.begin(), list.end(), [](auto& a, auto& b) { return a.second.n != b.second.n ? a.second.n > b.second.n : a.second.w > b.second.w; });
@@ -2216,7 +2457,7 @@ static void augmentSection() {
                 augIcon(id, 22);
                 ImGui::PopID();
                 ImGui::SameLine();
-                textCol(augCol(id), augName(id));
+                augLink(id);
                 ImGui::TableNextColumn(); ImGui::Text("%d", a.n);
                 ImGui::TableNextColumn(); textCol(a.w * 2 >= a.n ? WIN : LOSS, std::to_string(pct(a.w, a.n)) + "%");
                 bar(a.w / (float)a.n * intro(0.4f), 60, 4, a.w * 2 >= a.n ? WIN : LOSS);
@@ -2280,7 +2521,7 @@ static void augmentSection() {
             ImGui::SameLine();
             augIcon(best, 22);
             ImGui::SameLine();
-            textCol(augCol(best), augName(best));
+            augLink(best);
             ImGui::SameLine();
             muted("%d games  ·  %d%%", ba.n, pct(ba.w, ba.n));
             ImGui::PopID();
@@ -2301,7 +2542,7 @@ static void augmentSection() {
                 ImGui::PushID(id + 900000);
                 augIcon(id, 22);
                 ImGui::SameLine();
-                textCol(augCol(id), augName(id));
+                augLink(id);
                 ImGui::SameLine();
                 muted("%s games  ·", fmtInt(m.n).c_str());
                 ImGui::SameLine();
@@ -2311,6 +2552,100 @@ static void augmentSection() {
         }
     }
     endPanel();
+}
+
+// ---------- augment page: one augment across the players you've met and your own games ----------
+
+static void augmentPage() {
+    static int shownFor = 0;
+    static std::shared_ptr<Pending> req;
+    static json detail;
+    if (!openAug) { shownFor = 0; return; }
+    if (shownFor != openAug) shownFor = openAug, detail = json(), req = fetch("/api/metaug?id=" + std::to_string(openAug));
+    if (req && req->ready()) { if (req->resp.status == 200) detail = req->resp.data(); req.reset(); }
+    ImGui::OpenPopup("aug");
+    ImVec2 ds = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowSize(ImVec2(std::min(640.f, ds.x - 60), std::min(720.f, ds.y - 80)), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(ds.x / 2, ds.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    bool keep = true;
+    int id = openAug;
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, U(T().bottom, 0.98f));
+    if (ImGui::BeginPopupModal("aug", &keep, ImGuiWindowFlags_NoTitleBar)) {
+        augIcon(id, 56);
+        ImGui::SameLine();
+        ImGui::BeginGroup();
+        ImGui::PushFont(fBig); textCol(augCol(id), augName(id)); ImGui::PopFont();
+        auto it = augs.find(id);
+        if (it != augs.end() && !it->second.rarity.empty()) {
+            std::string r = it->second.rarity; // "kGold" -> "Gold"
+            if (r.size() > 1 && r[0] == 'k') r = r.substr(1);
+            muted("%s augment", r.c_str());
+        }
+        ImGui::EndGroup();
+        ImGui::SameLine(ImGui::GetContentRegionAvail().x + ImGui::GetCursorPosX() - 30);
+        if (ImGui::Button(" X ")) keep = false;
+        ImGui::Spacing();
+
+        // your own games with it
+        int n = 0, w = 0;
+        std::map<int, int> onChamp;
+        for (const Row& r : season.empty() ? real : season) {
+            auto ids = augIds(r.st);
+            if (std::find(ids.begin(), ids.end(), id) == ids.end()) continue;
+            n++, w += r.win, onChamp[r.champ]++;
+        }
+        heading("You");
+        if (!n) muted("You haven't taken this augment in your saved games.");
+        else {
+            ImGui::Text("%d games  ·", n);
+            ImGui::SameLine();
+            textCol(w * 2 >= n ? WIN : LOSS, std::to_string(pct(w, n)) + "% win rate");
+            for (auto& [c, k] : onChamp) {
+                ImGui::PushID(c);
+                imageBox(champIcon(c), 22, 11);
+                tip(champName(c) + ": " + std::to_string(k) + (k == 1 ? " game" : " games"));
+                ImGui::PopID();
+                ImGui::SameLine();
+            }
+            ImGui::NewLine();
+        }
+
+        ImGui::Spacing();
+        int mn = (int)num(detail, "n"), mw = (int)num(detail, "w");
+        heading("Players you've met", mn ? fmtInt(mn) + " games with this augment" : "");
+        if (detail.is_null()) muted("Loading...");
+        else if (!mn) muted("None of the players you've met have taken it yet.");
+        else {
+            textCol(mw * 2 >= mn ? WIN : LOSS, std::to_string(pct(mw, mn)) + "% win rate");
+            auto top = [&](const char* key, int minN, size_t count, auto draw) {
+                std::vector<std::tuple<double, int, int, int>> list;
+                for (auto& [k, a] : obj(detail, key).items())
+                    if (num(a, "n") >= minN) list.push_back({num(a, "w") / num(a, "n"), std::atoi(k.c_str()), (int)num(a, "n"), (int)num(a, "w")});
+                std::sort(list.rbegin(), list.rend());
+                if (list.empty()) muted("Not enough games yet (each needs %d+).", minN);
+                for (size_t i = 0; i < list.size() && i < count; i++) {
+                    auto [rate, k, cn, cw] = list[i];
+                    ImGui::PushID(k);
+                    draw(k);
+                    ImGui::SameLine();
+                    muted("%d games  ·", cn);
+                    ImGui::SameLine();
+                    textCol(cw * 2 >= cn ? WIN : LOSS, std::to_string(pct(cw, cn)) + "%");
+                    ImGui::PopID();
+                }
+            };
+            ImGui::Spacing();
+            heading("Best champions with it", "5+ games");
+            top("champs", 5, 8, [](int c) { imageBox(champIcon(c), 22, 11); ImGui::SameLine(); ImGui::TextUnformatted(champName(c).c_str()); });
+            ImGui::Spacing();
+            heading("Best paired with", "taken together 5+ times");
+            top("pairs", 5, 8, [](int a) { augIcon(a, 22); ImGui::SameLine(); augLink(a); });
+        }
+        if (ImGui::IsKeyPressed(ImGuiKey_Escape)) keep = false;
+        ImGui::EndPopup();
+    }
+    ImGui::PopStyleColor();
+    if (!keep) { if (openAug == id) openAug = 0; ImGui::CloseCurrentPopup(); }
 }
 
 // ---------- duo partners ----------
@@ -2536,6 +2871,10 @@ void dashboardFrame() {
         if (!strcmp(v, "settings")) settingsOpen = true;
         if (!strcmp(v, "report") && !rows.empty() && !reportGame) reportGame = rows[0].gameId;
         if ((!strcmp(v, "share") || !strcmp(v, "sharesave")) && !D.is_null() && !g_capture.done) shareOpen = true;
+        if (!strcmp(v, "recap") && !D.is_null()) shareOpen = true, shareKind = 1;
+        static bool csvDone = false; // testing: write the CSV once the season has loaded
+        if (!strcmp(v, "csv") && !season.empty() && staticLoaded && !csvDone) csvDone = true, fprintf(stderr, "csv: %s\n", exportCsv().c_str());
+        if (!strncmp(v, "aug:", 4) && !D.is_null() && !openAug) openAug = atoi(v + 4);
         if (!strcmp(v, "season")) ImGui::SetScrollY(1000);
         if (!strncmp(v, "theme:", 6)) themeIdx = std::clamp(atoi(v + 6), 0, (int)IM_ARRAYSIZE(THEMES) - 1);
         if (!strncmp(v, "motion:", 7)) motionIdx = std::clamp(atoi(v + 7), 0, (int)IM_ARRAYSIZE(MOTIONS) - 1);
@@ -2605,6 +2944,7 @@ void dashboardFrame() {
     if (indent > 0) ImGui::Unindent(indent);
     ImGui::EndChild();
     championPage();
+    augmentPage();
     reportCardWindow();
     shareCardWindow();
     settingsWindow();

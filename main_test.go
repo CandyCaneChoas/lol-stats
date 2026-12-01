@@ -95,3 +95,31 @@ func TestMetPicks(t *testing.T) {
 		t.Fatalf("summary = %+v (a duplicate augment counts once)", k)
 	}
 }
+
+func TestMetPicksArenaPlacement(t *testing.T) {
+	var g gameRecord
+	json.Unmarshal([]byte(`{"gameId":9,"gameMode":"CHERRY","participants":[
+		{"participantId":1,"championId":1,"stats":{"win":false,"subteamPlacement":3,"playerAugment1":5}},
+		{"participantId":2,"championId":2,"stats":{"win":true,"subteamPlacement":6,"playerAugment1":5}}],
+		"participantIdentities":[{"participantId":1,"player":{"puuid":"a"}},{"participantId":2,"player":{"puuid":"b"}}]}`), &g)
+	p := g.picks("")
+	if !p["a"].W || p["b"].W {
+		t.Fatalf("Arena: 3rd place must count as a win and 6th as a loss, got %+v", p)
+	}
+}
+
+func TestMetAugDetail(t *testing.T) {
+	m := metFile{Picks: map[string]metPick{
+		"1:a": {C: 10, A: []int{5, 6}, W: true},
+		"1:b": {C: 20, A: []int{5, 5}},
+		"2:a": {C: 10, A: []int{7}, W: true}, // no 5: not counted
+	}}
+	d := metAugDetail(m, 5)
+	champs, pairs := d["champs"].(map[string]metAug), d["pairs"].(map[string]metAug)
+	if d["n"] != 2 || d["w"] != 1 || champs["10"] != (metAug{1, 1}) || champs["20"] != (metAug{1, 0}) {
+		t.Fatalf("detail = %+v", d)
+	}
+	if len(pairs) != 1 || pairs["6"] != (metAug{1, 1}) {
+		t.Fatalf("pairs = %+v (the augment itself and repeats must not pair)", pairs)
+	}
+}

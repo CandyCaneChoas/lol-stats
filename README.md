@@ -51,7 +51,17 @@ engine does the talking to the League client:
   to your numbers: how often **players you've met** pick each augment and how often they win
   with it, plus the top Mayhem win rates among them. The engine builds this in the background
   from the recent games of everyone you've played with or against (thousands of games, read
-  one player at a time from the League client, so the first pass takes about an hour)
+  one player at a time from the League client, so the first pass takes about an hour; it pauses
+  during champ select and games). In Arena, a top-4 finish counts as a win
+- **Augment pages**: click any augment for your record with it, the champions that win most with
+  it and the augments it pairs best with among players you've met. Champion pages list the best
+  augments on that champion
+- **Champ select helper**: while you hover or lock a champion, the scout panel shows your record
+  on it and its three best augments among players you've met
+- **Weekly recap**: in **Share**, a picture of your last 7 days (wins and losses, LP change, time
+  played, champion of the week, most improved stat against the week before)
+- **Export**: **Share > Export all games (CSV)** saves every saved game to `Documents\LoL Stats`
+  as a spreadsheet (date, mode, champion, result, KDA, CS, damage, gold, vision, role, augments)
 - **Duo partners**: the players who were on your team most often this season and how you do
   together (friends are marked). Click one to see their stats
 - **You vs them**: when you look up another player, a side-by-side comparison with your own

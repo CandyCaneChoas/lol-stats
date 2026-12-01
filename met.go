@@ -87,13 +87,14 @@ type gameRecord struct {
 		ID    int `json:"participantId"`
 		Champ int `json:"championId"`
 		Stats struct {
-			Win bool `json:"win"`
-			A1  int  `json:"playerAugment1"`
-			A2  int  `json:"playerAugment2"`
-			A3  int  `json:"playerAugment3"`
-			A4  int  `json:"playerAugment4"`
-			A5  int  `json:"playerAugment5"`
-			A6  int  `json:"playerAugment6"`
+			Win   bool `json:"win"`
+			Place int  `json:"subteamPlacement"` // Arena only: 1-8
+			A1    int  `json:"playerAugment1"`
+			A2    int  `json:"playerAugment2"`
+			A3    int  `json:"playerAugment3"`
+			A4    int  `json:"playerAugment4"`
+			A5    int  `json:"playerAugment5"`
+			A6    int  `json:"playerAugment6"`
 		} `json:"stats"`
 	} `json:"participants"`
 }
@@ -121,13 +122,17 @@ func (g gameRecord) picks(fallback string) map[string]metPick {
 		if len(augs) == 0 || pu == "" {
 			continue
 		}
-		out[pu] = metPick{g.GameCreation, g.GameMode, p.Champ, augs, s.Win}
+		win := s.Win
+		if s.Place > 0 { // Arena: top 4 of 8 counts as a win, matching the dashboard
+			win = s.Place <= 4
+		}
+		out[pu] = metPick{g.GameCreation, g.GameMode, p.Champ, augs, win}
 	}
 	return out
 }
 
 // scanMet runs one background pass: new augment games of yours first, then every player not read in the
-// last week. Progress is saved every 30 players, so quitting loses little.
+// last week. Progress is saved every 10 players, so quitting loses little.
 func scanMet(puuid string) {
 	if !metScan.TryLock() {
 		return
@@ -150,7 +155,8 @@ func scanMet(puuid string) {
 	gone, fails := false, 0 // the client went away (3 failures in a row): stop and try again on a later refresh
 	run := func(jobs []string, do func(string)) {
 		for _, j := range jobs {
-			if gone {
+			if gone || busyPlaying(c) {
+				gone = true // stop; the next refresh after the game starts a new pass
 				return
 			}
 			do(j)
@@ -213,7 +219,7 @@ func scanMet(puuid string) {
 		}
 	}
 	for len(todo) > 0 && !gone {
-		n := min(30, len(todo))
+		n := min(10, len(todo))
 		run(todo[:n], func(pu string) {
 			raw, ok := fetch("/lol-match-history/v1/products/lol/" + url.PathEscape(pu) + "/matches?begIndex=0&endIndex=49")
 			if !ok {
@@ -239,6 +245,18 @@ func scanMet(puuid string) {
 		todo = todo[n:]
 		saveMet(puuid, &m, &mu)
 	}
+}
+
+// busyPlaying reports champ select or a game in progress: the scan waits so it never slows the client then.
+func busyPlaying(c *lcuCreds) bool {
+	raw, _ := metGet(c, "/lol-gameflow/v1/gameflow-phase")
+	var ph string
+	json.Unmarshal(raw, &ph)
+	switch ph {
+	case "ChampSelect", "GameStart", "InProgress", "Reconnect":
+		return true
+	}
+	return false
 }
 
 // metHTTP is the dashboard's client connection with a longer timeout, for the slow match lists.
@@ -390,4 +408,53 @@ func metGames(mode string) [][]gamePick {
 		out = append(out, g)
 	}
 	return out
+}
+
+// handleMetAug serves one augment in detail, for the dashboard's augment page: which champions win with
+// it and which augments it pairs best with, among the players you've met. ?id=<augment id>
+func handleMetAug(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	id, err := strconv.Atoi(r.URL.Query().Get("id"))
+	if err != nil || metPuuid == "" {
+		writeJSONError(w, 400, "Pick an augment")
+		return
+	}
+	metMu.Lock()
+	m := loadMet(metPuuid)
+	metMu.Unlock()
+	json.NewEncoder(w).Encode(metAugDetail(m, id))
+}
+
+// metAugDetail counts, over every saved pick that includes augment id: picks and wins per champion and
+// per other augment taken in the same game.
+func metAugDetail(m metFile, id int) map[string]any {
+	total, champs, pairs := metAug{}, map[string]metAug{}, map[string]metAug{}
+	for _, p := range m.Picks {
+		has := false
+		for _, a := range p.A {
+			has = has || a == id
+		}
+		if !has {
+			continue
+		}
+		bump := func(x metAug) metAug {
+			x.N++
+			if p.W {
+				x.W++
+			}
+			return x
+		}
+		total = bump(total)
+		c := strconv.Itoa(p.C)
+		champs[c] = bump(champs[c])
+		seen := map[int]bool{id: true}
+		for _, a := range p.A {
+			if !seen[a] {
+				seen[a] = true
+				k := strconv.Itoa(a)
+				pairs[k] = bump(pairs[k])
+			}
+		}
+	}
+	return map[string]any{"id": id, "n": total.N, "w": total.W, "champs": champs, "pairs": pairs}
 }

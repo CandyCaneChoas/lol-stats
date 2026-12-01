@@ -671,6 +671,7 @@ func main() {
 	mux.HandleFunc("/api/live", handleLive)
 	mux.HandleFunc("/api/augstats", handleAugStats)
 	mux.HandleFunc("/api/met", handleMet)
+	mux.HandleFunc("/api/metaug", handleMetAug)
 	mux.HandleFunc("/api/overlay", handleOverlay)
 	mux.HandleFunc("/api/settings", handleSettings)
 	mux.HandleFunc("/api/scout", handleScout)

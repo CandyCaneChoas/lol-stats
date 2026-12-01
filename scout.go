@@ -151,6 +151,7 @@ func handleScout(w http.ResponseWriter, r *http.Request) {
 	type seat struct {
 		Puuid      string `json:"puuid"`
 		ChampionID int    `json:"championId"`
+		Intent     int    `json:"championPickIntent"` // champ select: the champion being hovered, before it's locked in
 	}
 	var teams [][]seat
 	switch phase {
@@ -179,7 +180,11 @@ func handleScout(w http.ResponseWriter, r *http.Request) {
 	for t, team := range teams {
 		out[t] = make([]scoutPlayer, len(team))
 		for i, s := range team {
-			out[t][i] = scoutPlayer{Champion: s.ChampionID, Me: s.Puuid != "" && s.Puuid == me.Puuid, Rank: "Hidden", NoHistory: true}
+			champ := s.ChampionID
+			if champ == 0 {
+				champ = s.Intent
+			}
+			out[t][i] = scoutPlayer{Champion: champ, Me: s.Puuid != "" && s.Puuid == me.Puuid, Rank: "Hidden", NoHistory: true}
 			if s.Puuid == "" { // hidden in ranked champ select, or a bot
 				continue
 			}
