@@ -677,6 +677,9 @@ func main() {
 	mux.HandleFunc("/api/scout", handleScout)
 	mux.HandleFunc("/api/update", handleUpdate)
 	mux.HandleFunc("/api/friends", handleFriends)
+	mux.HandleFunc("/api/friendrank", handleFriendRank)
+	mux.HandleFunc("/api/backup", handleBackup)
+	mux.HandleFunc("/api/discord", handleDiscord)
 	mux.HandleFunc("/api/phase", handlePhase)
 
 	// Listen only on this computer, on a free port.

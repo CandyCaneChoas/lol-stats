@@ -4,9 +4,13 @@ package main
 
 import (
 	"encoding/json"
+	"fmt"
 	"net/http"
+	"net/url"
 	"sort"
 	"strings"
+	"sync"
+	"time"
 )
 
 type friend struct {
@@ -110,4 +114,109 @@ func handlePhase(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	json.NewEncoder(w).Encode(map[string]json.RawMessage{"phase": raw})
+}
+
+// ---------- leaderboard: you and your friends by ranked solo/duo ----------
+
+type friendRank struct {
+	Name   string  `json:"name"`
+	Me     bool    `json:"me,omitempty"`
+	Rank   string  `json:"rank"` // "Gold II · 45 LP", "Unranked"
+	Tier   string  `json:"tier"`
+	Wins   int     `json:"wins"`
+	Losses int     `json:"losses"`
+	Score  int     `json:"-"`
+	Met    meeting `json:"met"`
+}
+
+var (
+	boardMu sync.Mutex
+	boardAt time.Time
+	board   []friendRank
+)
+
+var tiers = []string{"IRON", "BRONZE", "SILVER", "GOLD", "PLATINUM", "EMERALD", "DIAMOND", "MASTER", "GRANDMASTER", "CHALLENGER"}
+
+// rankScore orders ranks: tier, then division (IV lowest), then LP. Unranked is -1.
+func rankScore(tier, div string, lp int) int {
+	for i, t := range tiers {
+		if t == tier {
+			d := map[string]int{"IV": 0, "III": 1, "II": 2, "I": 3}[div]
+			return i*400 + d*100 + lp
+		}
+	}
+	return -1
+}
+
+// handleFriendRank answers your friends (and you) sorted by solo/duo rank. Each friend costs one ranked
+// lookup, so the list is rebuilt at most every 10 minutes.
+func handleFriendRank(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	c, err := client()
+	if err != nil || metPuuid == "" {
+		writeJSONError(w, 503, "Waiting for the client")
+		return
+	}
+	boardMu.Lock()
+	defer boardMu.Unlock()
+	if board != nil && time.Since(boardAt) < 10*time.Minute {
+		json.NewEncoder(w).Encode(board)
+		return
+	}
+	raw, err := lcuJSON(c, "/lol-chat/v1/friends")
+	if err != nil {
+		writeJSONError(w, 502, err.Error())
+		return
+	}
+	var in []struct{ GameName, GameTag, Puuid string }
+	json.Unmarshal(raw, &in)
+	type who struct {
+		name, puuid string
+		me          bool
+	}
+	people := []who{{"You", metPuuid, true}}
+	for _, f := range in {
+		if f.Puuid != "" && f.GameName != "" {
+			people = append(people, who{f.GameName + "#" + f.GameTag, f.Puuid, false})
+		}
+	}
+	meets := metMeetings(metPuuid)
+	out := make([]friendRank, len(people))
+	var wg sync.WaitGroup
+	slots := make(chan struct{}, 3)
+	for i, p := range people {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			slots <- struct{}{}
+			defer func() { <-slots }()
+			fr := friendRank{Name: p.name, Me: p.me, Rank: "Unranked", Score: -1}
+			if !p.me {
+				fr.Met = meets[p.puuid]
+			}
+			var ranked struct {
+				QueueMap map[string]struct {
+					Tier, Division string
+					LeaguePoints   int
+					Wins, Losses   int
+				} `json:"queueMap"`
+			}
+			if raw, err := lcuJSON(c, "/lol-ranked/v1/ranked-stats/"+url.PathEscape(p.puuid)); err == nil && json.Unmarshal(raw, &ranked) == nil {
+				if q, ok := ranked.QueueMap["RANKED_SOLO_5x5"]; ok && q.Tier != "" && q.Tier != "NONE" {
+					fr.Tier, fr.Wins, fr.Losses = q.Tier, q.Wins, q.Losses
+					fr.Score = rankScore(q.Tier, q.Division, q.LeaguePoints)
+					fr.Rank = strings.Title(strings.ToLower(q.Tier))
+					if fr.Score < 7*400 { // Master and up have no division
+						fr.Rank += " " + q.Division
+					}
+					fr.Rank += fmt.Sprintf(" · %d LP", q.LeaguePoints)
+				}
+			}
+			out[i] = fr
+		}()
+	}
+	wg.Wait()
+	sort.SliceStable(out, func(i, j int) bool { return out[i].Score > out[j].Score })
+	board, boardAt = out, time.Now()
+	json.NewEncoder(w).Encode(out)
 }

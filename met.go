@@ -458,3 +458,77 @@ func metAugDetail(m metFile, id int) map[string]any {
 	}
 	return map[string]any{"id": id, "n": total.N, "w": total.W, "champs": champs, "pairs": pairs}
 }
+
+// meeting is your history with one player, from games of yours the scan has read in full.
+type meeting struct {
+	With     int `json:"with"`     // games on your team
+	WithWins int `json:"withWins"` // ...that you won
+	Vs       int `json:"vs"`       // games against you
+	VsWins   int `json:"vsWins"`   // ...that you won
+}
+
+var (
+	meetMu    sync.Mutex
+	meetFor   string
+	meetAt    time.Time
+	meetCache map[string]meeting
+)
+
+// metMeetings returns, for every player you've shared a game with, how those games went. Same team is
+// read from the result (same win/loss), so Arena games, where 4 of 8 teams can "win", are left out.
+// Cached for a minute: the scout asks every few seconds.
+func metMeetings(me string) map[string]meeting {
+	meetMu.Lock()
+	defer meetMu.Unlock()
+	if me == "" {
+		return nil
+	}
+	if meetFor == me && time.Since(meetAt) < time.Minute {
+		return meetCache
+	}
+	metMu.Lock()
+	m := loadMet(me)
+	metMu.Unlock()
+	meetFor, meetAt, meetCache = me, time.Now(), meetingsFrom(m, me)
+	return meetCache
+}
+
+func meetingsFrom(m metFile, me string) map[string]meeting {
+	type seat struct {
+		pu  string
+		win bool
+	}
+	games := map[string][]seat{}
+	mine := map[string]bool{} // gameId -> did you win
+	for k, p := range m.Picks {
+		if p.M == "CHERRY" {
+			continue
+		}
+		i := strings.IndexByte(k, ':')
+		g, pu := k[:i], k[i+1:]
+		if pu == me {
+			mine[g] = p.W
+		} else {
+			games[g] = append(games[g], seat{pu, p.W})
+		}
+	}
+	out := map[string]meeting{}
+	for g, won := range mine {
+		for _, s := range games[g] {
+			x := out[s.pu]
+			if s.win == won {
+				x.With++
+				if won {
+					x.WithWins++
+				}
+			} else {
+				x.Vs++
+				if won {
+					x.VsWins++
+				}
+			}
+			out[s.pu] = x
+		}
+	}
+	return out
+}

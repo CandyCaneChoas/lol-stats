@@ -14,17 +14,18 @@ import (
 )
 
 type scoutPlayer struct {
-	Name      string `json:"name"` // "Name#TAG"; empty when hidden (ranked champ select) or a bot
-	Champion  int    `json:"champion"`
-	Me        bool   `json:"me"`
-	Rank      string `json:"rank"` // e.g. "Gold II · 45 LP", "Unranked"
-	Tier      string `json:"tier"`
-	Wins      int    `json:"wins"` // ranked solo/duo this season
-	Losses    int    `json:"losses"`
-	Recent    []bool `json:"recent"`  // last games, newest first: true = win
-	KDA       string `json:"kda"`     // over Recent
-	OnChamp   int    `json:"onChamp"` // of their last 20 games, how many on this champion
-	NoHistory bool   `json:"noHistory"`
+	Name      string  `json:"name"` // "Name#TAG"; empty when hidden (ranked champ select) or a bot
+	Champion  int     `json:"champion"`
+	Me        bool    `json:"me"`
+	Rank      string  `json:"rank"` // e.g. "Gold II · 45 LP", "Unranked"
+	Tier      string  `json:"tier"`
+	Wins      int     `json:"wins"` // ranked solo/duo this season
+	Losses    int     `json:"losses"`
+	Recent    []bool  `json:"recent"`  // last games, newest first: true = win
+	KDA       string  `json:"kda"`     // over Recent
+	OnChamp   int     `json:"onChamp"` // of their last 20 games, how many on this champion
+	NoHistory bool    `json:"noHistory"`
+	Met       meeting `json:"met"` // your earlier games with this player (from the players-you've-met scan)
 }
 
 // playerForm is the per-player part that doesn't depend on the champion; cached for 10 minutes.
@@ -203,5 +204,13 @@ func handleScout(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	wg.Wait()
+	meets := metMeetings(me.Puuid)
+	for t, team := range teams {
+		for i, s := range team {
+			if !out[t][i].Me {
+				out[t][i].Met = meets[s.Puuid]
+			}
+		}
+	}
 	json.NewEncoder(w).Encode(map[string]any{"phase": phase, "teams": out})
 }

@@ -25,6 +25,8 @@ type Settings struct {
 	OverlayAugments bool   `json:"overlayAugments"` // show the Mayhem augment plate
 	QueueAlert      bool   `json:"queueAlert"`      // sound + notification when a match is found
 	ReportCard      bool   `json:"reportCard"`      // show the report card after each game
+	DiscordRecap    bool   `json:"discordRecap"`    // post the weekly recap to DiscordWebhook (off unless you turn it on)
+	DiscordWebhook  string `json:"discordWebhook"`  // a webhook URL you made in your own Discord server
 }
 
 var overlayPositions = map[string]bool{"top-right": true, "top-left": true, "middle-right": true, "middle-left": true}

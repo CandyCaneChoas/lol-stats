@@ -66,14 +66,27 @@ engine does the talking to the League client:
   together (friends are marked). Click one to see their stats
 - **You vs them**: when you look up another player, a side-by-side comparison with your own
   numbers
+- **Augment review**: each report card in ARAM: Mayhem or Arena lists the augments you took with
+  their win rate among players you've met, and up to three that win more often on that champion
+- **Played with before**: in champ select and loading, a tag on each player you've shared games
+  with ("with you 3x, won 2", "vs you 2x, you won 1"), from the games the scan has read
+- **Leaderboard**: you and your friends ranked by Solo/Duo. Click a friend to see their stats
+- **Champion pool**: your strongest and toughest champions (3+ games) against your overall win rate
+- **Backup and restore**: **Settings > Back up now** saves your game history and players-you've-met
+  data to a zip in `Documents\LoL Stats`. Restoring adds a backup's games to what you have and
+  never removes any
+- **Weekly recap on Discord** (off by default): paste a webhook from your own Discord server in
+  Settings and your weekly recap is posted there every Monday
+- A notification when the players-you've-met scan has read everyone
 
 The dashboard is animated (count-ups, staggered reveals, draw-in charts) and respects the
 Windows "Animation effects" setting. It refreshes itself every minute without re-animating.
 
 No login, password or API key is needed. The program talks to the League client that is
 already running and logged in on your PC, over the same local connection the client uses
-itself. Nothing is sent anywhere else (the one exception is the optional update check,
-which only asks GitHub whether a newer version exists).
+itself. Nothing is sent anywhere else, with two exceptions: the update check, which only asks
+GitHub whether a newer version exists, and the weekly Discord recap, which is off unless you
+turn it on and paste your own webhook.
 
 ## How to use
 

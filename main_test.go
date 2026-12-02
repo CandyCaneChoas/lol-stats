@@ -3,6 +3,10 @@ package main
 import (
 	"encoding/json"
 	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
 )
@@ -121,5 +125,76 @@ func TestMetAugDetail(t *testing.T) {
 	}
 	if len(pairs) != 1 || pairs["6"] != (metAug{1, 1}) {
 		t.Fatalf("pairs = %+v (the augment itself and repeats must not pair)", pairs)
+	}
+}
+
+func TestMeetingsFrom(t *testing.T) {
+	m := metFile{Picks: map[string]metPick{
+		"1:me": {M: "KIWI", W: true}, "1:a": {M: "KIWI", W: true}, "1:b": {M: "KIWI", W: false},
+		"2:me": {M: "KIWI", W: false}, "2:a": {M: "KIWI", W: true},
+		"3:a":  {M: "KIWI", W: true},                                  // a game without you: not counted
+		"4:me": {M: "CHERRY", W: true}, "4:a": {M: "CHERRY", W: true}, // Arena: skipped
+	}}
+	got := meetingsFrom(m, "me")
+	if got["a"] != (meeting{With: 1, WithWins: 1, Vs: 1, VsWins: 0}) || got["b"] != (meeting{Vs: 1, VsWins: 1}) {
+		t.Fatalf("meetings = %+v", got)
+	}
+}
+
+func TestRankScore(t *testing.T) {
+	if !(rankScore("GOLD", "I", 0) > rankScore("GOLD", "II", 99) && rankScore("PLATINUM", "IV", 0) > rankScore("GOLD", "I", 99) &&
+		rankScore("MASTER", "I", 0) > rankScore("DIAMOND", "I", 99) && rankScore("", "", 0) == -1) {
+		t.Fatal("rank order wrong")
+	}
+}
+
+func TestBackupRestore(t *testing.T) {
+	t.Setenv("AppData", t.TempDir())
+	writeFileAtomic(historyPath("p1"), historyFile{Games: map[string]json.RawMessage{"1": json.RawMessage(`{"gameId":1}`)}, LP: []lpPoint{{T: 5, Queue: "Q"}}})
+	writeFileAtomic(metPath("p1"), metFile{Picks: map[string]metPick{"1:a": {C: 3}}, Players: map[string]int64{"a": 9}})
+	zipPath, err := writeBackup(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// later: the saved data moved on (a newer game), then the old backup is restored
+	writeFileAtomic(historyPath("p1"), historyFile{Games: map[string]json.RawMessage{"2": json.RawMessage(`{"gameId":2}`)}})
+	os.Remove(metPath("p1"))
+	n, skipped, err := restoreBackup(zipPath)
+	if err != nil || n != 1 || skipped {
+		t.Fatalf("restore = %d, %v, %v", n, skipped, err)
+	}
+	h, m := loadHistory("p1"), loadMet("p1")
+	if len(h.Games) != 2 || len(h.LP) != 1 || m.Picks["1:a"].C != 3 || m.Players["a"] != 9 {
+		t.Fatalf("after restore: history %+v, met %+v", h, m)
+	}
+	for _, bad := range []string{"../x.json", "history/../../x.json", "met/a.b.json", "other/x.json", "history/x.txt", `history/..\x.json`} {
+		if _, _, ok := backupEntry(bad); ok {
+			t.Errorf("entry %q accepted", bad)
+		}
+	}
+}
+
+func TestDiscord(t *testing.T) {
+	for u, want := range map[string]bool{
+		"https://discord.com/api/webhooks/123/abcDEF_-x": true, "https://discordapp.com/api/webhooks/1/t": true,
+		"https://evil.com/api/webhooks/1/t": false, "http://discord.com/api/webhooks/1/t": false, "https://discord.com/api/webhooks/1/": false,
+		"https://discord.com/api/webhooks/1/t/../x": false, "https://discord.com.evil.io/api/webhooks/1/t": false, "": false,
+	} {
+		if validWebhook(u) != want {
+			t.Errorf("validWebhook(%q) = %v", u, !want)
+		}
+	}
+	var got map[string]any
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		b, _ := io.ReadAll(r.Body)
+		json.Unmarshal(b, &got)
+		w.WriteHeader(204)
+	}))
+	defer srv.Close()
+	if err := postDiscord(srv.URL, "hello @everyone"); err != nil || got["content"] != "hello @everyone" || got["username"] != "LoL Stats" {
+		t.Fatalf("post = %v, body %v", err, got)
+	}
+	if got["allowed_mentions"] == nil {
+		t.Fatal("mentions must be disabled")
 	}
 }

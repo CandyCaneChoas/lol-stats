@@ -142,6 +142,7 @@ static std::unordered_map<int, std::shared_ptr<Pending>> champReq;
 static std::unordered_map<int, json> champData;  // full champion details (bio, abilities, skins)
 
 static json friendsData;                         // /api/friends
+static json boardData;                           // /api/friendrank: you and your friends by solo/duo rank
 static json metData;                             // /api/met: augment picks of the players you've met
 static std::string phase;                        // the client's gameflow phase, polled every second
 static bool reportPending = false;               // a game just ended: show its report card once it's in the history
@@ -310,13 +311,24 @@ static void poll() {
         if (t > reportUntil) reportPending = false;
         else nextLoad = std::min(nextLoad, std::max(t, updatedAt + 15));
     }
-    static std::shared_ptr<Pending> phaseReq, friendsReq, metReq;
-    static double nextPhase = 0, nextFriends = 0, nextMet = 0;
+    static std::shared_ptr<Pending> phaseReq, friendsReq, metReq, boardReq;
+    static double nextPhase = 0, nextFriends = 0, nextMet = 0, nextBoard = 0;
     if (!metReq && t >= nextMet && !D.is_null()) metReq = fetch("/api/met");
     if (metReq && metReq->ready()) {
         json m = metReq->resp.data();
-        if (m.is_object() && m.contains("modes")) metData = m;
+        if (m.is_object() && m.contains("modes")) {
+            // the players-you've-met scan just caught up: say so once
+            if (truthy(metData, "scanning") && !truthy(m, "scanning") && num(m, "read") >= num(m, "players") && num(m, "players") > 0)
+                trayNotify("Players you've met: scan finished", "Read " + std::to_string((int)num(m, "players")) + " players. Augment rates are up to date.");
+            metData = m;
+        }
         metReq.reset(), nextMet = t + 60;
+    }
+    if (!boardReq && t >= nextBoard && !D.is_null()) boardReq = fetch("/api/friendrank");
+    if (boardReq && boardReq->ready()) {
+        json b = boardReq->resp.data();
+        if (b.is_array()) boardData = b;
+        boardReq.reset(), nextBoard = t + (b.is_array() ? 600 : 30);
     }
     if (!phaseReq && t >= nextPhase) phaseReq = fetch("/api/phase");
     if (phaseReq && phaseReq->ready()) {
@@ -546,7 +558,7 @@ static int openAug = 0; // the augment page being shown, or 0
 static void augLink(int id) { // an augment's name that opens its page
     textCol(augCol(id), augName(id));
     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
-    if (ImGui::IsItemClicked()) openAug = id, openMastery = json(); // one page at a time
+    if (ImGui::IsItemClicked()) openAug = id, openMastery = json(), reportGame = 0; // one page at a time
 }
 
 // ---------- background ----------
@@ -1201,11 +1213,15 @@ static void matchHistory(float w) {
 }
 
 static void friendsPanel(float w);
+static void leaderboardPanel(float w);
 static void duoPanel(float w);
+static void poolPanel(float w);
 static void sideColumn(float w) {
     ImGui::BeginGroup();
     friendsPanel(w);
+    leaderboardPanel(w);
     duoPanel(w);
+    poolPanel(w);
     struct C { int id = 0, n = 0, w = 0; double k = 0, d = 0, a = 0; };
     std::map<int, C> by;
     for (const Row& r : real) { C& c = by[r.champ]; c.id = r.champ, c.n++, c.w += r.win, c.k += r.k, c.d += r.de, c.a += r.a; }
@@ -1547,6 +1563,18 @@ static void scoutSection() {
                 ImGui::SameLine();
                 ImGui::BeginGroup();
                 ImGui::PushFont(fBold); ImGui::TextUnformatted(who.c_str()); ImGui::PopFont();
+                // played with before: from the games of yours the met scan has read
+                if (const json* m = p.contains("met") && p["met"].is_object() ? &p["met"] : nullptr) {
+                    int wi = (int)num(*m, "with"), ww = (int)num(*m, "withWins"), vs = (int)num(*m, "vs"), vw = (int)num(*m, "vsWins");
+                    std::string tag;
+                    if (wi) tag = "with you " + std::to_string(wi) + "x, won " + std::to_string(ww);
+                    if (vs) tag += (tag.empty() ? "" : "  ·  ") + std::string("vs you ") + std::to_string(vs) + "x, you won " + std::to_string(vw);
+                    if (!tag.empty()) {
+                        ImGui::SameLine();
+                        textCol(T().accent, tag);
+                        if (ImGui::IsItemHovered()) ImGui::SetTooltip("Games you've shared, from the ones the players-you've-met scan has read");
+                    }
+                }
                 int on = (int)num(p, "onChamp");
                 muted("%s", champ ? (champName(champ) + (on ? "  ·  " + std::to_string(on) + " of last 20 on it" : "")).c_str() : "Picking...");
                 ImGui::EndGroup();
@@ -1827,6 +1855,36 @@ static void friendsPanel(float w) {
     endPanel();
 }
 
+static void leaderboardPanel(float w) {
+    if (!boardData.is_array() || boardData.size() < 2) return; // just you: nothing to compare
+    if (beginPanel("board", w)) {
+        heading("Leaderboard", "you and your friends  ·  solo/duo");
+        int shown = 0;
+        for (size_t i = 0; i < boardData.size(); i++) {
+            const json& f = boardData[i];
+            bool me = truthy(f, "me");
+            if (shown >= 10 && !me) continue; // top 10, plus you wherever you are
+            shown++;
+            std::string name = str(f, "name");
+            ImGui::PushID((int)i);
+            ImVec2 o = ImGui::GetCursorScreenPos();
+            float rw = ImGui::GetContentRegionAvail().x;
+            if (ImGui::InvisibleButton("b", ImVec2(rw, 22)) && !me) lookup(name);
+            if (!me) tip("View " + name.substr(0, name.find('#')) + "'s stats");
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            if (me) dl->AddRectFilled(o, ImVec2(o.x + rw, o.y + 22), U(T().accent, 0.12f), 4);
+            else if (ImGui::IsItemHovered()) dl->AddRectFilled(o, ImVec2(o.x + rw, o.y + 22), IM_COL32(255, 255, 255, 14), 4);
+            dl->AddText(ImVec2(o.x + 4, o.y + 3), U(MUTED), std::to_string(i + 1).c_str());
+            dl->AddText(fBold, fBold->LegacySize, ImVec2(o.x + 28, o.y + 3), U(TEXT), name.substr(0, name.find('#')).c_str());
+            std::string rank = str(f, "rank");
+            float rx = o.x + rw - ImGui::CalcTextSize(rank.c_str()).x - 4;
+            dl->AddText(ImVec2(rx, o.y + 3), U(tierColor(str(f, "tier"))), rank.c_str());
+            ImGui::PopID();
+        }
+    }
+    endPanel();
+}
+
 // ---------- report card (pops up after each game; also from a game's details) ----------
 
 static void reportCardWindow() {
@@ -1935,6 +1993,60 @@ static void reportCardWindow() {
         char gl[96];
         if (double cs = num(g, "cs")) { double v = r->cs / std::max(r->mins, 1.0); snprintf(gl, sizeof gl, "Goal %.1f CS/min: this game %.1f", cs, v); textCol(v >= cs ? WIN : MUTED, gl); }
         if (double kda = num(g, "kda")) { snprintf(gl, sizeof gl, "Goal %.1f KDA: this game %.2f", kda, r->kda()); textCol(r->kda() >= kda ? WIN : MUTED, gl); }
+        // augment review: each pick against the players you've met (on this champion when there's enough, else overall)
+        std::vector<int> picked = augIds(r->st);
+        const json& mm = obj(obj(metData, "modes"), str(r->g, "gameMode").c_str());
+        if (!picked.empty() && num(mm, "players") > 0) {
+            std::string cid = std::to_string(r->champ);
+            const json& onChamp = obj(obj(mm, "byChamp"), cid.c_str());
+            auto rate = [&](int id, int& n) { // win rate among players you've met: this champion (5+ games), else everyone
+                const json& c = obj(onChamp, std::to_string(id).c_str());
+                const json& a = num(c, "n") >= 5 ? c : obj(obj(mm, "augs"), std::to_string(id).c_str());
+                n = (int)num(a, "n");
+                return n ? num(a, "w") / n : -1.0;
+            };
+            ImGui::Spacing();
+            heading("Your augments", "win rate among players you've met");
+            double best = 0;
+            int above = 0, known = 0;
+            for (int id : picked) {
+                int n = 0;
+                double rt = rate(id, n);
+                ImGui::PushID(id);
+                augIcon(id, 22);
+                ImGui::SameLine();
+                augLink(id);
+                ImGui::SameLine();
+                if (rt < 0) muted("no data yet");
+                else {
+                    textCol(rt >= 0.5 ? WIN : LOSS, std::to_string((int)std::lround(rt * 100)) + "%");
+                    ImGui::SameLine();
+                    muted("(%d games%s)", n, num(obj(onChamp, std::to_string(id).c_str()), "n") >= 5 ? (" on " + champName(r->champ)).c_str() : "");
+                    best = std::max(best, rt), known++, above += rt >= 0.5;
+                }
+                ImGui::PopID();
+            }
+            if (known) muted("%d of %d picks win more than half the time for players you've met.", above, known);
+            // options on this champion that beat your best pick (5+ games each)
+            std::vector<std::pair<double, int>> better;
+            for (auto& [k, a] : onChamp.items()) {
+                int id = std::atoi(k.c_str());
+                if (num(a, "n") >= 5 && std::find(picked.begin(), picked.end(), id) == picked.end() && num(a, "w") / num(a, "n") > best)
+                    better.push_back({num(a, "w") / num(a, "n"), id});
+            }
+            std::sort(better.rbegin(), better.rend());
+            if (!better.empty()) {
+                muted("Higher win rates on %s:", champName(r->champ).c_str());
+                for (size_t i = 0; i < better.size() && i < 3; i++) {
+                    ImGui::SameLine();
+                    ImGui::PushID(better[i].second + 500000);
+                    augLink(better[i].second);
+                    ImGui::SameLine(0, 4);
+                    textCol(WIN, std::to_string((int)std::lround(better[i].first * 100)) + "%");
+                    ImGui::PopID();
+                }
+            }
+        }
         ImGui::Spacing();
         if (button("Close", true)) keep = false;
         if (ImGui::IsKeyPressed(ImGuiKey_Escape)) keep = false;
@@ -2049,15 +2161,35 @@ static Week weekOf(double from, double to) {
     return x;
 }
 
+// The week's best champion: 2+ games, highest win rate, then most games; else the most played.
+static void weekBest(const Week& cur, int& bestChamp, int& bn, int& bw) {
+    bestChamp = bn = bw = 0;
+    for (auto& [c, nw] : cur.champs)
+        if (nw.first >= 2 && (!bestChamp || nw.second * bn > bw * nw.first || (nw.second * bn == bw * nw.first && nw.first > bn))) bestChamp = c, bn = nw.first, bw = nw.second;
+    if (!bestChamp) for (auto& [c, nw] : cur.champs) if (nw.first > bn) bestChamp = c, bn = nw.first, bw = nw.second;
+}
+static int rankValue(const json& p);
+// Solo/Duo LP change across the 7 days before nowMs, from the saved snapshots; "-" when unknown.
+static std::string weekLp(double nowMs) {
+    const double day = 86400000.0;
+    const json *first = nullptr, *last = nullptr;
+    for (const json& p : lpHistory) {
+        if (str(p, "queue") != "RANKED_SOLO_5x5") continue;
+        if (num(p, "t") < nowMs - 7 * day) first = &p; // the last snapshot before the week starts
+        else { if (!first) first = &p; last = &p; }
+    }
+    if (!first || !last || first == last) return "-";
+    int d = rankValue(*last) - rankValue(*first);
+    return (d > 0 ? "+" : "") + std::to_string(d);
+}
+
 static void drawRecapCard(ImVec2 o, float W, float H) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 b(o.x + W, o.y + H);
     double nowMs = (double)time(nullptr) * 1000, day = 86400000.0;
     Week cur = weekOf(nowMs - 7 * day, nowMs + day), prev = weekOf(nowMs - 14 * day, nowMs - 7 * day);
-    int bestChamp = 0, bn = 0, bw = 0;
-    for (auto& [c, nw] : cur.champs) // best champion: 2+ games, highest win rate, then most games
-        if (nw.first >= 2 && (!bestChamp || nw.second * bn > bw * nw.first || (nw.second * bn == bw * nw.first && nw.first > bn))) bestChamp = c, bn = nw.first, bw = nw.second;
-    if (!bestChamp) for (auto& [c, nw] : cur.champs) if (nw.first > bn) bestChamp = c, bn = nw.first, bw = nw.second;
+    int bestChamp, bn, bw;
+    weekBest(cur, bestChamp, bn, bw);
 
     dl->AddRectFilled(o, b, U(T().bottom), 18);
     if (bestChamp) artFill(dl, champArt(bestChamp, "uncenteredSplashPath"), ImVec2(o.x + W * 0.35f, o.y), b, 0.55f, 18);
@@ -2073,15 +2205,7 @@ static void drawRecapCard(ImVec2 o, float W, float H) {
         dl->AddText(fBig, 26, ImVec2(o.x + 40, o.y + 200), U(MUTED), "No games in the last 7 days.");
         return;
     }
-    // LP change in Solo/Duo across the week, from the saved snapshots
-    std::string lpText = "-";
-    const json *first = nullptr, *last = nullptr;
-    for (const json& p : lpHistory) {
-        if (str(p, "queue") != "RANKED_SOLO_5x5") continue;
-        if (num(p, "t") < nowMs - 7 * day) first = &p; // the last snapshot before the week starts
-        else { if (!first) first = &p; last = &p; }
-    }
-    if (first && last && first != last) { int d = rankValue(*last) - rankValue(*first); lpText = (d > 0 ? "+" : "") + std::to_string(d); }
+    std::string lpText = weekLp(nowMs);
     char kda[16], cpm[16], hrs[16];
     snprintf(kda, sizeof kda, "%.2f", (cur.K + cur.A) / std::max(cur.De, 1.0));
     snprintf(cpm, sizeof cpm, "%.1f", cur.cs / std::max(cur.mins, 1.0));
@@ -2181,6 +2305,62 @@ static void showInFolder(const std::string& path) {
         MultiByteToWideChar(CP_UTF8, 0, path.c_str(), -1, w.data(), (int)w.size());
         ShellExecuteW(nullptr, L"open", L"explorer.exe", (L"/select,\"" + std::wstring(w.c_str()) + L"\"").c_str(), nullptr, SW_SHOWNORMAL);
     });
+}
+
+static std::string narrow(const std::wstring& w) {
+    std::string out(WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, nullptr, 0, nullptr, nullptr), 0);
+    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), -1, out.data(), (int)out.size(), nullptr, nullptr);
+    return out.c_str();
+}
+static std::wstring docsDir() { // Documents\LoL Stats, or "" if Windows won't say where Documents is
+    std::wstring dir;
+    PWSTR docs = nullptr;
+    if (SUCCEEDED(SHGetKnownFolderPath(FOLDERID_Documents, 0, nullptr, &docs))) dir = std::wstring(docs) + L"\\LoL Stats";
+    CoTaskMemFree(docs);
+    return dir;
+}
+static std::shared_ptr<Pending> postJson(const std::string& path, const json& body) {
+    auto p = std::make_shared<Pending>();
+    std::string b = body.dump();
+    runInBackground([p, path, b] { p->resp = http("POST", path, b); p->done.store(true, std::memory_order_release); });
+    return p;
+}
+
+// The weekly recap as a Discord message (plain text; Discord shows **bold**).
+static std::string recapText() {
+    double nowMs = (double)time(nullptr) * 1000, day = 86400000.0;
+    Week cur = weekOf(nowMs - 7 * day, nowMs + day);
+    if (!cur.n) return "";
+    int best, bn, bw;
+    weekBest(cur, best, bn, bw);
+    char kda[16];
+    snprintf(kda, sizeof kda, "%.2f", (cur.K + cur.A) / std::max(cur.De, 1.0));
+    std::string t = "**" + str(obj(D, "summoner"), "gameName", "Summoner") + "'s week** (" + dateText(nowMs - 6 * day, "%b %d") + " - " + dateText(nowMs, "%b %d") + ")\n";
+    t += std::to_string(cur.n) + " games  ·  " + std::to_string(cur.w) + "W " + std::to_string(cur.n - cur.w) + "L (" + std::to_string(pct(cur.w, cur.n)) + "%)  ·  KDA " + kda + "\n";
+    if (best) t += "Champion of the week: " + champName(best) + " (" + std::to_string(bw) + "-" + std::to_string(bn - bw) + ")\n";
+    std::string lp = weekLp(nowMs);
+    if (lp != "-") t += "Solo/Duo: " + lp + " LP\n";
+    return t + "_LoL Stats_";
+}
+
+// Once a week (the first time the window runs on a Monday or later), post the last 7 days to Discord.
+static std::shared_ptr<Pending> discordReq;
+static std::string discordMsg;
+static void discordWeekly() {
+    if (discordReq && discordReq->ready()) {
+        discordMsg = discordReq->resp.status == 200 ? "Posted the weekly recap to Discord." : "Discord: " + str(discordReq->resp.data(), "error", "couldn't post");
+        discordReq.reset();
+    }
+    if (discordReq || !settings.is_object() || !truthy(settings, "discordRecap") || str(settings, "discordWebhook").empty() || !staticLoaded || D.is_null()) return;
+    time_t now = time(nullptr);
+    tm lt;
+    localtime_s(&lt, &now);
+    long long week = ((long long)_mkgmtime(&lt) / 86400 + 3) / 7; // local days since 1970 (a Thursday); +3 starts weeks on Monday
+    if (!prefs.contains("discordWeek")) { prefs["discordWeek"] = week, savePrefs(); return; } // first time on: start counting from now
+    if ((long long)num(prefs, "discordWeek") >= week) return;
+    prefs["discordWeek"] = week, savePrefs(); // once per week, even if the post fails (the message says why)
+    std::string text = recapText();
+    if (!text.empty()) discordReq = postJson("/api/discord", json{{"text", text}});
 }
 
 static int shareKind = 0; // 0 = season card, 1 = weekly recap
@@ -2650,6 +2830,50 @@ static void augmentPage() {
 
 // ---------- duo partners ----------
 
+// Champion pool: your strongest and toughest champions (3+ saved games; ARAM spreads games thin), against your overall win rate.
+static void poolPanel(float w) {
+    const std::vector<Row>& pool = season.empty() ? real : season;
+    struct C { int id = 0, n = 0, w = 0; };
+    std::map<int, C> by;
+    int all = 0, allW = 0;
+    for (const Row& r : pool) { C& c = by[r.champ]; c.id = r.champ, c.n++, c.w += r.win; all++, allW += r.win; }
+    std::vector<C> enough;
+    for (auto& [_, c] : by) if (c.n >= 3) enough.push_back(c);
+    if (enough.size() < 3 || !all) return;
+    std::sort(enough.begin(), enough.end(), [](const C& a, const C& b) { return a.w * b.n != b.w * a.n ? a.w * b.n > b.w * a.n : a.n > b.n; });
+    int avg = pct(allW, all);
+    if (beginPanel("pool", w)) {
+        heading("Champion pool", "3+ games  ·  you win " + std::to_string(avg) + "% overall");
+        auto line = [&](const C& c) {
+            imageBox(champIcon(c.id), 22, 4);
+            ImGui::SameLine();
+            ImGui::TextUnformatted(champName(c.id).c_str());
+            ImGui::SameLine();
+            int p = pct(c.w, c.n);
+            textCol(p >= avg ? WIN : LOSS, std::to_string(p) + "%");
+            ImGui::SameLine();
+            muted("of %d", c.n);
+        };
+        muted("Strongest");
+        for (size_t i = 0; i < enough.size() && i < 3; i++) if (pct(enough[i].w, enough[i].n) > avg) line(enough[i]);
+        std::vector<C> tough;
+        for (size_t i = enough.size(); i-- > 3 && tough.size() < 3;) if (pct(enough[i].w, enough[i].n) < avg) tough.push_back(enough[i]);
+        if (!tough.empty()) {
+            ImGui::Spacing();
+            muted("Toughest");
+            for (const C& c : tough) line(c);
+        }
+        const C& b = enough[0];
+        if (pct(b.w, b.n) > avg) {
+            ImGui::Spacing();
+            ImGui::PushTextWrapPos(0);
+            muted("You win %d points more on %s than on average. When you have the pick, it's your safest choice.", pct(b.w, b.n) - avg, champName(b.id).c_str());
+            ImGui::PopTextWrapPos();
+        }
+    }
+    endPanel();
+}
+
 static void duoPanel(float w) {
     const json& teams = obj(obj(D, "history"), "teams");
     if (teams.empty()) return;
@@ -2790,6 +3014,78 @@ static void settingsWindow() {
             bool tilt = !prefs.contains("tiltNudge") || truthy(prefs, "tiltNudge");
             if (ImGui::Checkbox("Suggest a break after 3 losses in a row", &tilt)) prefs["tiltNudge"] = tilt, savePrefs();
             if (ImGui::SmallButton("Test notification")) trayNotify("Match found!", "Your League match is ready. Accept it in the client.");
+            ImGui::Spacing();
+            heading("Discord");
+            check("Post my weekly recap to Discord every Monday", "discordRecap");
+            static char hook[300] = "";
+            static bool hookLoaded = false;
+            if (!hookLoaded) snprintf(hook, sizeof hook, "%s", str(settings, "discordWebhook").c_str()), hookLoaded = true;
+            ImGui::SetNextItemWidth(-1);
+            ImGui::InputTextWithHint("##hook", "Webhook URL (Server Settings > Integrations > Webhooks)", hook, sizeof hook, ImGuiInputTextFlags_Password);
+            if (ImGui::IsItemDeactivatedAfterEdit()) settings["discordWebhook"] = std::string(hook), changed = true;
+            std::string h = hook;
+            bool okHook = h.rfind("https://discord.com/api/webhooks/", 0) == 0 || h.rfind("https://discordapp.com/api/webhooks/", 0) == 0 ||
+                          h.rfind("https://ptb.discord.com/api/webhooks/", 0) == 0 || h.rfind("https://canary.discord.com/api/webhooks/", 0) == 0;
+            if (!h.empty() && !okHook) textCol(LOSS, "That isn't a Discord webhook address.");
+            else muted("Only you see this address. Posts go to the channel you picked for the webhook.");
+            ImGui::BeginDisabled(!okHook || !truthy(settings, "discordRecap") || discordReq != nullptr);
+            if (ImGui::SmallButton("Post this week's recap now")) {
+                std::string text = recapText();
+                if (text.empty()) discordMsg = "No games in the last 7 days to post.";
+                else discordReq = postJson("/api/discord", json{{"text", text}});
+            }
+            ImGui::EndDisabled();
+            if (!discordMsg.empty()) { ImGui::SameLine(); muted("%s", discordMsg.c_str()); }
+            ImGui::Spacing();
+            heading("Your data", "saved games and players you've met");
+            static std::shared_ptr<Pending> backupReq;
+            static std::string backupMsg, backupFile;
+            static std::vector<std::wstring> backups;
+            static int pick = 0;
+            static bool listed = false;
+            std::wstring dir = docsDir();
+            if (!listed && !dir.empty()) {
+                backups.clear();
+                std::error_code ec;
+                for (auto& e : std::filesystem::directory_iterator(dir, ec))
+                    if (e.path().extension() == L".zip" && e.path().filename().wstring().rfind(L"LoLStats-backup-", 0) == 0) backups.push_back(e.path().wstring());
+                std::sort(backups.rbegin(), backups.rend()); // newest first (names carry the date)
+                pick = 0, listed = true;
+            }
+            if (backupReq && backupReq->ready()) {
+                json r = backupReq->resp.data();
+                if (backupReq->resp.status != 200) backupMsg = str(r, "error", "Something went wrong."), backupFile.clear();
+                else if (r.contains("file")) backupMsg = "Saved to Documents\\LoL Stats.", backupFile = str(r, "file");
+                else {
+                    backupMsg = "Added " + std::to_string((int)num(r, "games")) + " games from the backup.";
+                    if (truthy(r, "metSkipped")) backupMsg += " Players-you've-met data was skipped while the scan runs; try again when it finishes.";
+                    nextLoad = 0; // reload so the restored games show
+                }
+                backupReq.reset(), listed = false;
+            }
+            ImGui::BeginDisabled(backupReq != nullptr || dir.empty());
+            if (ImGui::Button("Back up now")) backupReq = postJson("/api/backup", json{{"dir", narrow(dir)}});
+            tip("Back up", "Saves your game history and players-you've-met data to a zip in Documents\\LoL Stats. Copy it anywhere safe.");
+            if (!backups.empty()) {
+                ImGui::SameLine();
+                std::vector<std::string> names;
+                for (auto& b : backups) names.push_back(narrow(std::filesystem::path(b).filename().wstring()));
+                ImGui::SetNextItemWidth(200);
+                if (ImGui::BeginCombo("##restore", names[pick].c_str())) {
+                    for (int i = 0; i < (int)names.size(); i++) if (ImGui::Selectable(names[i].c_str(), i == pick)) pick = i;
+                    ImGui::EndCombo();
+                }
+                ImGui::SameLine();
+                if (ImGui::Button("Restore")) backupReq = postJson("/api/backup", json{{"restore", narrow(backups[pick])}});
+                tip("Restore", "Adds the games in this backup to what you have. Nothing you have now is removed.");
+            }
+            ImGui::EndDisabled();
+            if (!backupMsg.empty()) {
+                ImGui::PushTextWrapPos(ImGui::GetCursorPosX() + 430);
+                muted("%s", backupMsg.c_str());
+                ImGui::PopTextWrapPos();
+                if (!backupFile.empty()) { ImGui::SameLine(); if (ImGui::SmallButton("Show in folder")) showInFolder(backupFile); }
+            }
             if (changed) saveSettings();
         } else {
             muted("Loading...");
@@ -2948,6 +3244,7 @@ void dashboardFrame() {
     reportCardWindow();
     shareCardWindow();
     settingsWindow();
+    discordWeekly();
     goalsWindow();
     ImGui::End();
 }
