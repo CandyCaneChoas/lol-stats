@@ -198,3 +198,17 @@ func TestDiscord(t *testing.T) {
 		t.Fatal("mentions must be disabled")
 	}
 }
+
+func TestModeAverages(t *testing.T) {
+	g := func(mode string, dur, k, d, a, cs, vis int) json.RawMessage {
+		return json.RawMessage(fmt.Sprintf(`{"gameMode":%q,"gameDuration":%d,"participants":[{"stats":{"kills":%d,"deaths":%d,"assists":%d,"totalMinionsKilled":%d,"neutralMinionsKilled":0,"visionScore":%d}}]}`, mode, dur, k, d, a, cs, vis))
+	}
+	h := historyFile{Games: map[string]json.RawMessage{
+		"1": g("KIWI", 600, 5, 2, 5, 30, 10), "2": g("KIWI", 1200, 5, 3, 5, 30, 5),
+		"3": g("CLASSIC", 1800, 0, 9, 0, 200, 40), "4": g("KIWI", 120, 20, 0, 20, 99, 99), // other mode; remake
+	}}
+	a := modeAverages(h, "KIWI")
+	if a.Games != 2 || a.CSM != 2 || a.KDA != 4 || a.VPM != 0.5 {
+		t.Fatalf("averages = %+v", a)
+	}
+}

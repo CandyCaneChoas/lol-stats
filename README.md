@@ -78,6 +78,15 @@ engine does the talking to the League client:
 - **Weekly recap on Discord** (off by default): paste a webhook from your own Discord server in
   Settings and your weekly recap is posted there every Monday
 - A notification when the players-you've-met scan has read everyone
+- **Instant start**: the window opens on your last saved dashboard right away and updates it as
+  soon as the League client answers
+- **Match history filters**: mode, wins or losses and champion, with the win rate of what's shown;
+  your own history lists every saved game, 20 at a time
+- **Champion pages** open on a full splash art with a mastery ring and your numbers on that
+  champion as big tiles
+- **Overlay**: a stat glows gold when it beats your usual in that mode, and **Size: Auto** grows
+  the overlay with your screen like League's HUD
+- **Settings** in tabs (Look, Overlay, Alerts, Discord, Your data)
 
 The dashboard is animated (count-ups, staggered reveals, draw-in charts) and respects the
 Windows "Animation effects" setting. It refreshes itself every minute without re-animating.

@@ -266,17 +266,36 @@ static std::string dataPath() {
     return p;
 }
 
+// Instant start: the last good /api/data answer for your own account is kept in lastdata.json, so the
+// window opens on it right away and swaps in fresh data as soon as the client answers.
+static bool fromCache = false;
+static std::filesystem::path cachePath() { return std::filesystem::path(prefsPath()).replace_filename(L"lastdata.json"); }
+
 // Polls the engine on timers; results land in the globals above.
 static void poll() {
     double t = now();
+    static bool triedCache = false;
+    if (!triedCache && D.is_null()) {
+        triedCache = true;
+        std::ifstream f{cachePath()};
+        json j = json::parse(f, nullptr, false);
+        if (j.is_object() && j.contains("summoner")) D = myD = j, buildRows(), myReal = real, renderAt = t, fromCache = true;
+    }
     if (!dataReq && t >= nextLoad) dataReq = fetch(dataPath());
     if (dataReq && dataReq->ready()) {
         const Resp& r = dataReq->resp;
         json j = r.data();
         if (r.status == 200 && j.is_object()) {
             if (r.body != lastBody) {
-                D = j, lastBody = r.body;
+                D = j, lastBody = r.body, fromCache = false;
                 buildRows();
+                if (player.empty()) runInBackground([body = r.body] { // write to a temp file, then swap, so a crash never leaves half a file
+                    std::filesystem::path p = cachePath(), tmp = p;
+                    tmp += L".tmp";
+                    { std::ofstream f(tmp, std::ios::binary); f << body; if (!f) return; }
+                    std::error_code ec;
+                    std::filesystem::rename(tmp, p, ec);
+                });
                 if (renderAt == 0) renderAt = t;
                 if (player.empty()) { // your own games: spot the one that just finished
                     myD = D, myReal = real;
@@ -322,7 +341,7 @@ static void poll() {
                 trayNotify("Players you've met: scan finished", "Read " + std::to_string((int)num(m, "players")) + " players. Augment rates are up to date.");
             metData = m;
         }
-        metReq.reset(), nextMet = t + 60;
+        metReq.reset(), nextMet = t + (m.contains("modes") ? 60 : 5); // not ready yet (the window may be showing saved data): ask again soon
     }
     if (!boardReq && t >= nextBoard && !D.is_null()) boardReq = fetch("/api/friendrank");
     if (boardReq && boardReq->ready()) {
@@ -688,6 +707,7 @@ static void header() {
     int kind = ph == PHASES.end() ? 0 : ph->second.second;
     if (!errorMsg.empty()) label = "Disconnected", kind = 0;
     if (D.is_null()) label = "Connecting", kind = 1;
+    else if (fromCache) label = "Saved data  ·  connecting", kind = 1;
     ImVec4 dot = kind == 2 ? rgb(0x3ddc84) : kind == 1 ? T().accent : MUTED;
     ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6);
     ImVec2 p = ImGui::GetCursorScreenPos();
@@ -1150,14 +1170,59 @@ static void matchDetail(const Row& r) {
     ImGui::Spacing();
 }
 
+// Match history filters: mode, result and champion; 20 games at a time with "Show more".
+static int mhMode = 0, mhResult = 0, mhChamp = 0, mhLimit = 20;
+static int modeOf(const Row& r) { // 1 Mayhem, 2 Arena, 3 Ranked, 4 everything else
+    std::string m = str(r.g, "gameMode");
+    int q = (int)num(r.g, "queueId");
+    return m == "KIWI" ? 1 : m == "CHERRY" ? 2 : (q == 420 || q == 440) ? 3 : 4;
+}
+
 static void matchHistory(float w) {
     if (beginPanel("matches", w)) {
-        heading("Match history", rows.empty() ? "" : std::to_string(std::min<size_t>(rows.size(), 20)) + " most recent  ·  click a game for details");
-        if (rows.empty()) muted("No recent matches found.");
-        for (size_t i = 0; i < rows.size() && i < 20; i++) {
-            const Row& r = rows[i];
+        // your own account: every saved game (more than the client's recent list); someone else: their recent games
+        const std::vector<Row>& src = player.empty() && !season.empty() ? season : rows;
+        std::vector<const Row*> list;
+        for (const Row& r : src)
+            if ((!mhMode || modeOf(r) == mhMode) && (!mhResult || (mhResult == 1) == r.win) && (!mhChamp || r.champ == mhChamp)) list.push_back(&r);
+        heading("Match history", src.empty() ? "" : std::to_string(list.size()) + " of " + std::to_string(src.size()) + " games  ·  click a game for details");
+        // filter chips
+        auto chip = [](const char* label, bool on) {
+            ImGui::PushStyleColor(ImGuiCol_Button, on ? U(T().accent, 0.85f) : U(P(0.6f)));
+            ImGui::PushStyleColor(ImGuiCol_ButtonHovered, U(T().accent, on ? 1.f : 0.35f));
+            ImGui::PushStyleColor(ImGuiCol_Text, on ? rgb(0x10141c) : TEXT);
+            bool hit = ImGui::SmallButton(label);
+            ImGui::PopStyleColor(3);
+            ImGui::SameLine();
+            return hit;
+        };
+        static const char* MODES[] = {"All modes", "Mayhem", "Arena", "Ranked", "Other"};
+        for (int i = 0; i < 5; i++) if (chip(MODES[i], mhMode == i)) mhMode = i, mhLimit = 20;
+        ImGui::TextUnformatted(" ");
+        ImGui::SameLine();
+        static const char* RES[] = {"Wins and losses", "Wins", "Losses"};
+        for (int i = 0; i < 3; i++) if (chip(RES[i], mhResult == i)) mhResult = i, mhLimit = 20;
+        std::map<std::string, int> champsSeen;
+        for (const Row& r : src) champsSeen[champName(r.champ)] = r.champ;
+        ImGui::SetNextItemWidth(150);
+        if (ImGui::BeginCombo("##mhchamp", mhChamp ? champName(mhChamp).c_str() : "All champions")) {
+            if (ImGui::Selectable("All champions", !mhChamp)) mhChamp = 0, mhLimit = 20;
+            for (auto& [nm, id] : champsSeen) if (ImGui::Selectable(nm.c_str(), id == mhChamp)) mhChamp = id, mhLimit = 20;
+            ImGui::EndCombo();
+        }
+        if (mhMode || mhResult || mhChamp) {
+            int wins = 0;
+            for (auto* r : list) wins += r->win;
+            ImGui::SameLine();
+            muted("%d%% win rate", pct(wins, (double)list.size()));
+        }
+        ImGui::Spacing();
+        if (src.empty()) muted("No recent matches found.");
+        else if (list.empty()) muted("No games match these filters.");
+        for (size_t i = 0; i < list.size() && (int)i < mhLimit; i++) {
+            const Row& r = *list[i];
             ImGui::PushID((int)i);
-            float slide = intro(0.2f + i * 0.03f, 0.5f), rw = ImGui::GetContentRegionAvail().x, rh = 58;
+            float slide = intro(0.2f + std::min<size_t>(i, 20) * 0.03f, 0.5f), rw = ImGui::GetContentRegionAvail().x, rh = 58;
             ImVec2 o = ImGui::GetCursorScreenPos();
             o.x += (1 - slide) * 40;
             bool click = ImGui::InvisibleButton("row", ImVec2(rw, rh));
@@ -1207,6 +1272,10 @@ static void matchHistory(float w) {
             if (open) matchDetail(r);
             ImGui::PopID();
             ImGui::Dummy(ImVec2(0, 2));
+        }
+        if ((int)list.size() > mhLimit) {
+            ImGui::Spacing();
+            if (button(("Show more  (" + std::to_string(list.size() - mhLimit) + " left)").c_str())) mhLimit += 20;
         }
     }
     endPanel();
@@ -1377,24 +1446,42 @@ static void championPage() {
         int id = (int)num(m, "championId");
         const json* c = champDetails(id);
         std::string name = champName(id);
-        // hero: splash art with the name over it
-        float w = ImGui::GetContentRegionAvail().x, hh = 240;
+        // hero: full splash art, the name large over it, and mastery as a ring
+        float w = ImGui::GetContentRegionAvail().x, hh = 330;
         ImVec2 o = ImGui::GetCursorScreenPos();
         ImDrawList* dl = ImGui::GetWindowDrawList();
-        dl->AddRectFilled(o, ImVec2(o.x + w, o.y + hh), U(P(0.55f)), 10);
-        artFill(dl, champArt(id, "uncenteredSplashPath"), o, ImVec2(o.x + w, o.y + hh), 0.9f, 10);
-        dl->AddRectFilledMultiColor(ImVec2(o.x, o.y + hh * 0.4f), ImVec2(o.x + w, o.y + hh), 0, 0, U(T().bottom), U(T().bottom));
-        ImGui::Dummy(ImVec2(w, hh - 82));
-        imageBox(champIcon(id), 64, 32);
-        ImGui::SameLine();
-        ImGui::BeginGroup();
-        ImGui::PushFont(fBig); ImGui::TextUnformatted(name.c_str()); ImGui::PopFont();
+        float in = intro(0, 0.9f);
+        dl->AddRectFilled(o, ImVec2(o.x + w, o.y + hh), U(P(0.55f)), 12);
+        artFill(dl, champArt(id, "uncenteredSplashPath"), o, ImVec2(o.x + w, o.y + hh), 0.95f * in, 12);
+        dl->AddRectFilledMultiColor(ImVec2(o.x, o.y + hh * 0.35f), ImVec2(o.x + w, o.y + hh), 0, 0, U(T().bottom), U(T().bottom));
+        dl->AddRectFilledMultiColor(o, ImVec2(o.x + w * 0.5f, o.y + hh), U(T().bottom, 0.55f), 0, 0, U(T().bottom, 0.55f));
+        dl->AddRect(o, ImVec2(o.x + w, o.y + hh), U(T().accent, 0.55f), 12, 0, 1.5f);
+        dl->AddLine(ImVec2(o.x + 24, o.y + hh - 2), ImVec2(o.x + 24 + (w - 48) * in, o.y + hh - 2), U(T().accent), 3); // accent sweep
+        if (ImTextureID t = image(champIcon(id))) dl->AddImageRounded(t, ImVec2(o.x + 24, o.y + hh - 112), ImVec2(o.x + 88, o.y + hh - 48), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 32);
+        dl->AddCircle(ImVec2(o.x + 56, o.y + hh - 80), 33, U(T().accent), 0, 2);
+        dl->AddText(fHuge, 50, ImVec2(o.x + 104 + (1 - in) * 30, o.y + hh - 122), U(TEXT, in), name.c_str());
         if (c) {
             std::string title = str(*c, "title");
             if (!title.empty()) title[0] = (char)toupper((unsigned char)title[0]);
-            muted("%s", title.c_str());
+            dl->AddText(fBold, fBold->LegacySize, ImVec2(o.x + 106, o.y + hh - 62), U(T().accent, in), title.c_str());
         }
-        ImGui::EndGroup();
+        { // mastery ring
+            double since = num(m, "championPointsSinceLastLevel"), until = num(m, "championPointsUntilNextLevel");
+            float frac = (since + until ? (float)(since / (since + until)) : 1.f) * in, R = 46;
+            ImVec2 cc(o.x + w - 80, o.y + hh - 86);
+            dl->AddCircleFilled(cc, R + 8, U(T().bottom, 0.75f));
+            dl->PathArcTo(cc, R, 0, 6.2832f, 64);
+            dl->PathStroke(U(TEXT, 0.15f), ImDrawFlags_None, 7.f);
+            dl->PathArcTo(cc, R, -1.5708f, -1.5708f + 6.2832f * frac, 64);
+            dl->PathStroke(U(T().accent), ImDrawFlags_None, 7.f);
+            std::string lv = "M" + std::to_string((int)num(m, "championLevel"));
+            ImVec2 ls = fBig->CalcTextSizeA(30, FLT_MAX, 0, lv.c_str());
+            dl->AddText(fBig, 30, ImVec2(cc.x - ls.x / 2, cc.y - ls.y / 2 - 6), U(TEXT), lv.c_str());
+            std::string pts = compact(num(m, "championPoints")) + " pts";
+            ImVec2 ps = ImGui::CalcTextSize(pts.c_str());
+            dl->AddText(ImVec2(cc.x - ps.x / 2, cc.y + 12), U(MUTED), pts.c_str());
+        }
+        ImGui::Dummy(ImVec2(w, hh));
         ImGui::SetCursorScreenPos(ImVec2(o.x + w - 34, o.y + 8));
         if (ImGui::Button(" X ")) keep = false;
         ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + hh + 8));
@@ -1414,19 +1501,34 @@ static void championPage() {
                 ImGui::PopStyleColor();
             }
         }
+        { // your record on this champion as big number tiles (every saved game for you)
+            const std::vector<Row>& pool = player.empty() && !season.empty() ? season : real;
+            int n = 0, wn = 0; double K = 0, De = 0, A = 0, cs = 0, mins = 0, dmg = 0;
+            for (const Row& r : pool) if (r.champ == id) n++, wn += r.win, K += r.k, De += r.de, A += r.a, cs += r.cs, mins += r.mins, dmg += r.dmg;
+            ImGui::Spacing();
+            if (n) {
+                char kda[16], cpm[16], dpm[16];
+                snprintf(kda, sizeof kda, "%.2f", (K + A) / std::max(De, 1.0));
+                snprintf(cpm, sizeof cpm, "%.1f", cs / std::max(mins, 1.0));
+                snprintf(dpm, sizeof dpm, "%s", fmtInt(dmg / std::max(mins, 1.0)).c_str());
+                std::pair<std::string, const char*> tiles[] = {{std::to_string(n), "games"}, {std::to_string(pct(wn, n)) + "%", "win rate"}, {kda, "KDA"}, {cpm, "CS per minute"}, {dpm, "damage per minute"}};
+                float gap = 8, tw = (ImGui::GetContentRegionAvail().x - gap * 4) / 5;
+                ImVec2 t0 = ImGui::GetCursorScreenPos();
+                for (int i = 0; i < 5; i++) {
+                    ImVec2 p(t0.x + i * (tw + gap), t0.y);
+                    dl->AddRectFilled(p, ImVec2(p.x + tw, p.y + 70), U(P(0.6f)), 10);
+                    dl->AddRect(p, ImVec2(p.x + tw, p.y + 70), U(T().accent, 0.35f), 10);
+                    ImVec4 col = i == 1 ? (wn * 2 >= n ? WIN : LOSS) : TEXT;
+                    dl->AddText(fBig, 26, ImVec2(p.x + 12, p.y + 8), U(col), tiles[i].first.c_str());
+                    dl->AddText(ImVec2(p.x + 12, p.y + 44), U(MUTED), tiles[i].second);
+                }
+                ImGui::Dummy(ImVec2(0, 74));
+            } else muted("You have no saved games on %s yet.", name.c_str());
+        }
         ImGui::Spacing();
         heading("Mastery");
-        double since = num(m, "championPointsSinceLastLevel"), until = num(m, "championPointsUntilNextLevel");
-        ImGui::PushFont(fBig);
-        textCol(T().accent, "M" + std::to_string((int)num(m, "championLevel")));
-        ImGui::PopFont();
-        ImGui::SameLine(0, 16);
-        ImGui::BeginGroup();
-        ImGui::Text("%s points", fmtInt(num(m, "championPoints")).c_str());
-        bar(since + until ? (float)(since / (since + until)) : 1, ImGui::GetContentRegionAvail().x, 8, T().accent);
-        if (until) muted("%s points to level %d", fmtInt(until).c_str(), (int)num(m, "championLevel") + 1);
-        else muted("Level progress complete");
-        ImGui::EndGroup();
+        double until = num(m, "championPointsUntilNextLevel");
+        kv("Points", fmtInt(num(m, "championPoints")) + (until ? "  ·  " + fmtInt(until) + " to level " + std::to_string((int)num(m, "championLevel") + 1) : ""));
         kv("Highest grade", str(m, "highestGrade", "-"));
         kv("Last played", num(m, "lastPlayTime") ? timeAgo(num(m, "lastPlayTime")) : "-");
         if (m.contains("championSeasonMilestone")) kv("Season milestone", std::to_string((int)num(m, "championSeasonMilestone")));
@@ -1436,10 +1538,10 @@ static void championPage() {
         if (!req.empty()) kv("Next milestone needs", req + (num(next, "totalGamesRequires") ? " in " + std::to_string((int)num(next, "totalGamesRequires")) + " games" : ""));
 
         ImGui::Spacing();
-        heading(("Your recent games on " + name).c_str());
-        std::vector<const Row*> mine;
-        for (const Row& r : real) if (r.champ == id) mine.push_back(&r);
-        if (mine.empty()) muted("No games on this champion in your recent match history.");
+        heading(("Your games on " + name).c_str());
+        std::vector<const Row*> mine; // the same games as the tiles above
+        for (const Row& r : player.empty() && !season.empty() ? season : real) if (r.champ == id) mine.push_back(&r);
+        if (mine.empty()) muted("No games on this champion yet.");
         else {
             int wins = 0; double K = 0, De = 0, A = 0, cs = 0, mins = 0;
             for (auto* r : mine) wins += r->win, K += r->k, De += r->de, A += r->a, cs += r->cs, mins += r->mins;
@@ -2613,7 +2715,11 @@ static void augmentSection() {
         int picks = 0;
         for (auto& [mode, mm] : obj(metData, "modes").items()) picks += (int)num(mm, "players");
         sub += "  ·  Met: " + fmtInt(picks) + " games of " + fmtInt(metRead) + " players you've played with or against";
-        if (metRead < metPlayers && truthy(metData, "scanning")) sub += " (reading " + std::to_string(metRead) + "/" + std::to_string(metPlayers) + ")";
+        if (metRead < metPlayers) {
+            std::string why = str(metData, "why");
+            if (truthy(metData, "scanning")) sub += " (reading " + std::to_string(metRead) + "/" + std::to_string(metPlayers) + ")";
+            else sub += " (read " + std::to_string(metRead) + "/" + std::to_string(metPlayers) + (why.empty() ? "; continues on the next refresh" : ": " + why) + ")";
+        }
     } else if (metPlayers > 0) sub += "  ·  reading the games of " + std::to_string(metPlayers) + " players you've met...";
     heading("Augments", sub);
     float gap = ImGui::GetStyle().ItemSpacing.x, lw = pageW * 0.5f - gap / 2;
@@ -2976,45 +3082,61 @@ static void compareSection() {
 static void settingsWindow() {
     if (!settingsOpen) return;
     ImGui::OpenPopup("Settings");
-    ImGui::SetNextWindowSize(ImVec2(460, 0));
     ImGui::SetNextWindowPos(ImVec2(ImGui::GetIO().DisplaySize.x * 0.5f, ImGui::GetIO().DisplaySize.y * 0.5f), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
     if (ImGui::BeginPopupModal("Settings", &settingsOpen, ImGuiWindowFlags_AlwaysAutoResize)) {
+        // one tab per topic; each tab scrolls, so Settings fits on small screens
+        float bodyH = std::clamp(ImGui::GetIO().DisplaySize.y - 260, 200.f, 380.f);
+        auto beginTab = [&](const char* name) {
+            if (!ImGui::BeginTabItem(name)) return false;
+            ImGui::BeginChild(name, ImVec2(500, bodyH));
+            return true;
+        };
+        auto endTab = [] { ImGui::EndChild(); ImGui::EndTabItem(); };
+        ImGui::BeginTabBar("settabs");
+        if (beginTab("Look")) {
         heading("Look");
         const char* names[IM_ARRAYSIZE(THEMES)];
         for (int i = 0; i < IM_ARRAYSIZE(THEMES); i++) names[i] = THEMES[i].name;
         if (ImGui::Combo("Background", &themeIdx, names, IM_ARRAYSIZE(names))) savePrefs();
         if (ImGui::Combo("Motion", &motionIdx, MOTIONS, IM_ARRAYSIZE(MOTIONS))) savePrefs();
         muted("Effects switch off when Windows' animation effects are off.");
-        ImGui::Spacing();
-        heading("Overlay");
+        endTab();
+        }
         if (settings.is_object()) {
             bool changed = false;
             auto check = [&](const char* label, const char* key) {
                 bool v = truthy(settings, key);
                 if (ImGui::Checkbox(label, &v)) settings[key] = v, changed = true;
             };
+            if (beginTab("Overlay")) {
+            heading("Overlay");
             check("Turn on automatically when a game starts", "autoOverlay");
             static const char* POS[] = {"top-right", "top-left", "middle-right", "middle-left"};
             static const char* POSN[] = {"Top right", "Top left", "Middle right", "Middle left"};
             int pi = 0;
             for (int i = 0; i < 4; i++) if (str(settings, "overlayPosition") == POS[i]) pi = i;
             if (ImGui::Combo("Position", &pi, POSN, 4)) settings["overlayPosition"] = POS[pi], changed = true;
-            static const int SC[] = {100, 125, 150};
-            int si = 0;
-            for (int i = 0; i < 3; i++) if ((int)num(settings, "overlayScale") == SC[i]) si = i;
-            if (ImGui::Combo("Size", &si, "100%\0" "125%\0" "150%\0")) settings["overlayScale"] = SC[si], changed = true;
+            static const int SC[] = {0, 100, 125, 150};
+            int si = 1;
+            for (int i = 0; i < 4; i++) if ((int)num(settings, "overlayScale") == SC[i]) si = i;
+            if (ImGui::Combo("Size", &si, "Auto (match my screen)\0" "100%\0" "125%\0" "150%\0")) settings["overlayScale"] = SC[si], changed = true;
             check("Show most-picked augments in ARAM: Mayhem", "overlayAugments");
+            muted("Stats that beat your usual in that mode glow gold.");
             ImGui::Spacing();
             heading("Window");
             check("Closing the window keeps LoL Stats in the tray", "closeToTray");
-            ImGui::Spacing();
+            endTab();
+            }
+            if (beginTab("Alerts")) {
             heading("Notifications");
             check("Match found: notify me when League isn't the active window", "queueAlert");
             check("Show a report card after each game", "reportCard");
             bool tilt = !prefs.contains("tiltNudge") || truthy(prefs, "tiltNudge");
             if (ImGui::Checkbox("Suggest a break after 3 losses in a row", &tilt)) prefs["tiltNudge"] = tilt, savePrefs();
             if (ImGui::SmallButton("Test notification")) trayNotify("Match found!", "Your League match is ready. Accept it in the client.");
-            ImGui::Spacing();
+            endTab();
+            }
+            if (beginTab("Discord")) {
             heading("Discord");
             check("Post my weekly recap to Discord every Monday", "discordRecap");
             static char hook[300] = "";
@@ -3036,7 +3158,9 @@ static void settingsWindow() {
             }
             ImGui::EndDisabled();
             if (!discordMsg.empty()) { ImGui::SameLine(); muted("%s", discordMsg.c_str()); }
-            ImGui::Spacing();
+            endTab();
+            }
+            if (beginTab("Your data")) {
             heading("Your data", "saved games and players you've met");
             static std::shared_ptr<Pending> backupReq;
             static std::string backupMsg, backupFile;
@@ -3086,10 +3210,12 @@ static void settingsWindow() {
                 ImGui::PopTextWrapPos();
                 if (!backupFile.empty()) { ImGui::SameLine(); if (ImGui::SmallButton("Show in folder")) showInFolder(backupFile); }
             }
+            endTab();
+            }
             if (changed) saveSettings();
-        } else {
-            muted("Loading...");
         }
+        ImGui::EndTabBar();
+        if (!settings.is_object()) muted("Loading...");
         ImGui::Spacing();
         muted("LoL Stats %s%s", version.c_str(), updLatest.empty() ? "" : ("  ·  version " + updLatest + " is available").c_str());
         if (ImGui::Button("Close")) settingsOpen = false;

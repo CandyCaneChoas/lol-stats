@@ -326,9 +326,11 @@ static LRESULT CALLBACK wndProc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
     if (const wchar_t* o = wcsstr(args, L"--overlay")) return runOverlay(inst, _wtoi(o + 9)); // the in-game HUD (started by the engine)
-    // One copy at a time: a second launch just brings the first window forward.
-    CreateMutexW(nullptr, FALSE, L"Local\\LoLStatsWindow");
-    if (GetLastError() == ERROR_ALREADY_EXISTS) {
+    // One copy at a time: a second launch just brings the first window forward. A test copy (LOLSTATS_SHOT)
+    // runs beside the real app and must never poke it: that would pop the real window up, maybe mid-game.
+    bool testCopy = getenv("LOLSTATS_SHOT") != nullptr;
+    CreateMutexW(nullptr, FALSE, testCopy ? L"Local\\LoLStatsTestWindow" : L"Local\\LoLStatsWindow");
+    if (GetLastError() == ERROR_ALREADY_EXISTS && !testCopy) {
         if (HWND other = FindWindowW(L"LoLStatsWnd", nullptr)) PostMessageW(other, WM_SHOWME, 0, 0);
         return 0;
     }

@@ -18,8 +18,8 @@ static const int BASE_W = 380, BASE_H = 128; // strip + augment plate, at 100%
 
 struct Live {
     bool ok = false, mayhem = false;
-    std::string champ;
-    double csm = 0, kda = 0;
+    std::string champ, mode;
+    double csm = 0, kda = 0, mins = 1;
     int kp = 0, vision = 0;
 };
 
@@ -38,7 +38,9 @@ static Live summarize(const json& d) {
     for (const json& p : arr(d, "allPlayers")) if (str(p, "team") == str(*me, "team")) team += num(obj(p, "scores"), "kills");
     s.ok = true;
     s.champ = str(*me, "championName");
-    s.mayhem = str(obj(d, "gameData"), "gameMode") == "KIWI";
+    s.mode = str(obj(d, "gameData"), "gameMode");
+    s.mayhem = s.mode == "KIWI";
+    s.mins = mins;
     s.csm = num(sc, "creepScore") / mins;
     s.kp = team ? (int)std::lround(100 * (k + a) / team) : 0;
     s.kda = (k + a) / std::max(de, 1.0);
@@ -67,12 +69,14 @@ static void plate(ImDrawList* dl, ImVec2 a, ImVec2 b, float cut, bool pointed) {
 int runOverlay(HINSTANCE inst, int port) {
     g_port = port;
     json set = http("GET", "/api/settings").data();
-    float sc = std::clamp((float)num(set, "overlayScale", 100), 100.f, 150.f) / 100;
+    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+    // Auto (0): grow with the screen like League's HUD does (1080p = 100%, 1440p = 133%, 4K = 200%)
+    int pct = set.is_object() ? (int)num(set, "overlayScale", 100) : 100;
+    float sc = pct == 0 ? std::clamp(sh / 1080.f, 1.f, 2.f) : std::clamp((float)pct, 100.f, 150.f) / 100;
     bool showAugs = set.is_object() ? truthy(set, "overlayAugments") : true;
     std::string pos = str(set, "overlayPosition", "top-right");
-    int W = (int)(BASE_W * sc), H = (int)(BASE_H * sc);
-    int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
-    int x = sw - W - 12, y = 38; // just under League's top-right score panel
+    int W = (int)(BASE_W * sc), H = (int)(BASE_H * sc) + 8; // +8: room for the slide-in
+    int x = sw - W - 12, y = 30; // (38 minus the 8 px slide-in room) just under League's top-right score panel
     if (pos == "top-left") x = 12;
     if (pos == "middle-right") y = (sh - H) / 2;
     if (pos == "middle-left") x = 12, y = (sh - H) / 2;
@@ -120,8 +124,8 @@ int runOverlay(HINSTANCE inst, int port) {
     ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
     Live live;
-    json aug;
-    std::shared_ptr<Pending> liveReq, augReq;
+    json aug, avg; // avg: your usual numbers in this mode, for the "better than usual" glow
+    std::shared_ptr<Pending> liveReq, augReq, avgReq;
     ULONGLONG nextLive = 0, nextAug = 0, lastOk = GetTickCount64(), last = GetTickCount64();
     float fade = 0;
     for (;;) {
@@ -137,6 +141,12 @@ int runOverlay(HINSTANCE inst, int port) {
         }
         if (now - lastOk > 30000) break; // the engine is gone
         if (showAugs && live.mayhem && !augReq && now >= nextAug) augReq = fetch("/api/augstats"); // first build takes a few seconds
+        if (live.ok && avg.is_null() && !avgReq) avgReq = fetch("/api/averages?mode=" + live.mode); // modes are plain letters
+        if (avgReq && avgReq->ready()) {
+            json a = avgReq->resp.data();
+            avg = a.is_object() ? a : json::object();
+            avgReq.reset();
+        }
         if (augReq && augReq->ready()) {
             json a = augReq->resp.data();
             if (a.is_object()) aug = a;
@@ -151,20 +161,31 @@ int runOverlay(HINSTANCE inst, int port) {
         ImGui_ImplDX11_NewFrame();
         ImGui::NewFrame();
         ImDrawList* dl = ImGui::GetBackgroundDrawList();
+        bool glowing = false;
         if (fade > 0) {
-            // stats strip
-            float sx = 2, sy = 3 * sc, ex = W - 2.f, ey = sy + 34 * sc;
+            // stats strip; slides down a little as it fades in
+            float slide = (1 - fade) * (1 - fade) * 8;
+            float sx = 2, sy = 3 * sc + 8 - slide, ex = W - 2.f, ey = sy + 34 * sc;
             plate(dl, ImVec2(sx, sy), ImVec2(ex, ey), 12 * sc, true);
             char v[4][16];
             snprintf(v[0], 16, "%.1f", live.csm), snprintf(v[1], 16, "%d%%", live.kp), snprintf(v[2], 16, "%.2f", live.kda), snprintf(v[3], 16, "%d", live.vision);
             const char* labels[4] = {"CS/MIN", "KP", "KDA", "VISION"};
+            // better than your usual in this mode (5+ saved games, 5+ minutes in): the number glows gold
+            bool ready = num(avg, "games") >= 5 && live.mins >= 5;
+            bool better[4] = {ready && live.csm > num(avg, "csm") * 1.05, false, ready && live.kda > num(avg, "kda") * 1.05, ready && live.vision / live.mins > num(avg, "vpm") * 1.05};
+            glowing = better[0] || better[2] || better[3];
+            float pulse = 0.75f + 0.25f * sinf(now / 400.f);
             float cell = (ex - sx - 28 * sc) / 4, mid = (sy + ey) / 2;
             for (int i = 0; i < 4; i++) {
                 float cx = sx + 14 * sc + cell * i + cell / 2;
                 ImVec2 ls = fLabel->CalcTextSizeA(fLabel->LegacySize, FLT_MAX, 0, labels[i]), vs = fValue->CalcTextSizeA(fValue->LegacySize, FLT_MAX, 0, v[i]);
-                float start = cx - (ls.x + 6 * sc + vs.x) / 2;
+                float start = cx - (ls.x + 6 * sc + vs.x) / 2, vx = start + ls.x + 6 * sc;
                 dl->AddText(fLabel, fLabel->LegacySize, ImVec2(start, mid - ls.y / 2 + 1), col(0xa09b8c), labels[i]);
-                dl->AddText(fValue, fValue->LegacySize, ImVec2(start + ls.x + 6 * sc, mid - vs.y / 2), col(0xf0e6d2), v[i]);
+                if (better[i]) {
+                    ImVec2 gc(vx + vs.x / 2, mid);
+                    for (int g = 3; g >= 1; g--) dl->AddEllipseFilled(gc, ImVec2(vs.x / 2 + g * 4 * sc, vs.y / 2 + g * 2 * sc), col(0xf0c860, 0.07f * pulse * g));
+                }
+                dl->AddText(fValue, fValue->LegacySize, ImVec2(vx, mid - vs.y / 2), better[i] ? col(0xffd77a) : col(0xf0e6d2), v[i]);
                 if (i) dl->AddLine(ImVec2(sx + 14 * sc + cell * i, mid - 8 * sc), ImVec2(sx + 14 * sc + cell * i, mid + 8 * sc), col(0x785a28));
             }
             // augment plate (ARAM: Mayhem): most-taken augments on your champion, else across all players you've met
@@ -172,7 +193,7 @@ int runOverlay(HINSTANCE inst, int port) {
             bool useMine = num(mine, "players") >= 3;
             const json& list = useMine ? arr(mine, "top") : arr(aug, "overall");
             if (showAugs && live.mayhem && !list.empty()) {
-                float py = 44 * sc, ph = 80 * sc;
+                float py = ey + 7 * sc, ph = 80 * sc;
                 plate(dl, ImVec2(sx, py), ImVec2(ex, py + ph), 12 * sc, false);
                 std::string title = useMine ? "TOP AUGMENTS  ·  " + live.champ + "  ·  " + std::to_string((int)num(mine, "players")) + " PLAYERS"
                                             : "TOP AUGMENTS  ·  PLAYERS YOU'VE MET  ·  " + std::to_string((int)num(aug, "players")) + " GAMES";
@@ -213,7 +234,7 @@ int runOverlay(HINSTANCE inst, int port) {
         SIZE size{W, H};
         BLENDFUNCTION blend{AC_SRC_OVER, 0, (BYTE)(235 * fade), AC_SRC_ALPHA};
         UpdateLayeredWindow(hwnd, screen, &at, &size, mem, &src, 0, &blend, ULW_ALPHA);
-        MsgWaitForMultipleObjects(0, nullptr, FALSE, fade > 0 && fade < 1 ? 30 : 250, QS_ALLINPUT);
+        MsgWaitForMultipleObjects(0, nullptr, FALSE, (fade > 0 && fade < 1) || glowing ? 33 : 250, QS_ALLINPUT);
     }
     ImGui_ImplDX11_Shutdown();
     ImGui::DestroyContext();

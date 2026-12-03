@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"errors"
 	"log"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sort"
@@ -294,4 +295,54 @@ func writeFileAtomic(path string, v any) error {
 		return err
 	}
 	return os.Rename(tmp, path)
+}
+
+// averages is your usual CS/min, KDA and vision/min in one game mode, from saved games (no remakes).
+type averages struct {
+	Games int     `json:"games"`
+	CSM   float64 `json:"csm"`
+	KDA   float64 `json:"kda"`
+	VPM   float64 `json:"vpm"`
+}
+
+func modeAverages(h historyFile, mode string) averages {
+	var a averages
+	var k, d, as, cs, vis, mins float64
+	for _, raw := range h.Games {
+		var g struct {
+			GameMode     string  `json:"gameMode"`
+			GameDuration float64 `json:"gameDuration"`
+			Participants []struct {
+				Stats struct {
+					Kills, Deaths, Assists                   float64
+					TotalMinionsKilled, NeutralMinionsKilled float64
+					VisionScore                              float64
+				} `json:"stats"`
+			} `json:"participants"`
+		}
+		if json.Unmarshal(raw, &g) != nil || g.GameMode != mode || g.GameDuration < 300 || len(g.Participants) == 0 {
+			continue
+		}
+		s := g.Participants[0].Stats
+		a.Games++
+		k, d, as = k+s.Kills, d+s.Deaths, as+s.Assists
+		cs, vis, mins = cs+s.TotalMinionsKilled+s.NeutralMinionsKilled, vis+s.VisionScore, mins+g.GameDuration/60
+	}
+	if a.Games > 0 {
+		a.CSM, a.KDA, a.VPM = cs/mins, (k+as)/max(d, 1), vis/mins
+	}
+	return a
+}
+
+// handleAverages: GET /api/averages?mode=KIWI, for the overlay's "better than usual" glow.
+func handleAverages(w http.ResponseWriter, r *http.Request) {
+	w.Header().Set("Content-Type", "application/json")
+	if metPuuid == "" {
+		writeJSONError(w, 503, "Waiting for your account")
+		return
+	}
+	historyMu.Lock()
+	h := loadHistory(metPuuid)
+	historyMu.Unlock()
+	json.NewEncoder(w).Encode(modeAverages(h, r.URL.Query().Get("mode")))
 }

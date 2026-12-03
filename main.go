@@ -282,7 +282,9 @@ func handleData(w http.ResponseWriter, r *http.Request) {
 		if h := recordHistory(me.Puuid, result["matches"], result["ranked"]); h != nil {
 			result["history"] = h
 			metPuuid = me.Puuid
-			go scanMet(me.Puuid)
+			if os.Getenv("LOLSTATS_SHOT") == "" { // a test copy must not scan beside the real app: both write the same file
+				go scanMet(me.Puuid)
+			}
 		}
 	}
 	json.NewEncoder(w).Encode(result)
@@ -680,6 +682,7 @@ func main() {
 	mux.HandleFunc("/api/friendrank", handleFriendRank)
 	mux.HandleFunc("/api/backup", handleBackup)
 	mux.HandleFunc("/api/discord", handleDiscord)
+	mux.HandleFunc("/api/averages", handleAverages)
 	mux.HandleFunc("/api/phase", handlePhase)
 
 	// Listen only on this computer, on a free port.

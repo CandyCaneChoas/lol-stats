@@ -44,7 +44,12 @@ var (
 	metMu    sync.Mutex // guards the file
 	metScan  sync.Mutex // one scan at a time
 	metPuuid string     // the signed-in account, set by the dashboard's refresh
+	// why the scan isn't reading right now, shown next to its progress ("" while it reads or when done)
+	metWhyMu sync.Mutex
+	metWhy   string
 )
+
+func setMetWhy(s string) { metWhyMu.Lock(); metWhy = s; metWhyMu.Unlock() }
 
 func metPath(puuid string) string {
 	dir, err := os.UserConfigDir()
@@ -140,8 +145,10 @@ func scanMet(puuid string) {
 	defer metScan.Unlock()
 	c, err := client()
 	if err != nil {
+		setMetWhy("waiting for the League client")
 		return
 	}
+	setMetWhy("")
 	historyMu.Lock()
 	h := loadHistory(puuid)
 	historyMu.Unlock()
@@ -155,8 +162,11 @@ func scanMet(puuid string) {
 	gone, fails := false, 0 // the client went away (3 failures in a row): stop and try again on a later refresh
 	run := func(jobs []string, do func(string)) {
 		for _, j := range jobs {
-			if gone || busyPlaying(c) {
+			if !gone && busyPlaying(c) {
 				gone = true // stop; the next refresh after the game starts a new pass
+				setMetWhy("paused while you're in champ select or a game")
+			}
+			if gone {
 				return
 			}
 			do(j)
@@ -167,6 +177,7 @@ func scanMet(puuid string) {
 		if err != nil {
 			if fails++; fails >= 3 {
 				gone = true
+				setMetWhy("the League client stopped answering; it tries again in a minute")
 			}
 			return nil, false
 		}
@@ -219,7 +230,7 @@ func scanMet(puuid string) {
 		}
 	}
 	for len(todo) > 0 && !gone {
-		n := min(10, len(todo))
+		n := min(3, len(todo)) // save often: closing the app mid-batch loses the batch
 		run(todo[:n], func(pu string) {
 			raw, ok := fetch("/lol-match-history/v1/products/lol/" + url.PathEscape(pu) + "/matches?begIndex=0&endIndex=49")
 			if !ok {
@@ -377,7 +388,10 @@ func handleMet(w http.ResponseWriter, r *http.Request) {
 			read++
 		}
 	}
-	json.NewEncoder(w).Encode(map[string]any{"players": len(m.Players), "read": read, "scanning": !metScanIdle(), "modes": metSummary(m)})
+	metWhyMu.Lock()
+	why := metWhy
+	metWhyMu.Unlock()
+	json.NewEncoder(w).Encode(map[string]any{"players": len(m.Players), "read": read, "scanning": !metScanIdle(), "why": why, "modes": metSummary(m)})
 }
 
 func metScanIdle() bool {

@@ -21,7 +21,7 @@ type Settings struct {
 	AutoOverlay     bool   `json:"autoOverlay"`     // turn the overlay on when a game starts
 	CloseToTray     bool   `json:"closeToTray"`     // closing the window keeps LoL Stats running in the tray
 	OverlayPosition string `json:"overlayPosition"` // see overlayPositions
-	OverlayScale    int    `json:"overlayScale"`    // percent: 100, 125 or 150
+	OverlayScale    int    `json:"overlayScale"`    // percent: 100, 125 or 150; 0 = auto (by screen height)
 	OverlayAugments bool   `json:"overlayAugments"` // show the Mayhem augment plate
 	QueueAlert      bool   `json:"queueAlert"`      // sound + notification when a match is found
 	ReportCard      bool   `json:"reportCard"`      // show the report card after each game
@@ -36,7 +36,7 @@ func (s *Settings) fix() {
 	if !overlayPositions[s.OverlayPosition] {
 		s.OverlayPosition = "top-right"
 	}
-	if s.OverlayScale != 125 && s.OverlayScale != 150 {
+	if s.OverlayScale != 0 && s.OverlayScale != 125 && s.OverlayScale != 150 { // 0 = auto: follow the screen size
 		s.OverlayScale = 100
 	}
 }
