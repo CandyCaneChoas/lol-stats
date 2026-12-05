@@ -340,10 +340,21 @@ func loadAugments(c *lcuCreds) []augAsset {
 	} else if err := json.Unmarshal(raw, &out); err != nil {
 		log.Printf("  (augment list unreadable: %v)", err)
 	}
-	for i := range out { // a few are just spaces: blank lets the window and overlay show "Augment <id>"
+	for i := range out { // a few are blank in the client's list: take the name from the icon file instead
 		out[i].Name = strings.TrimSpace(out[i].Name)
+		if out[i].Name == "" {
+			out[i].Name = augNameFromIcon(out[i].Icon)
+		}
 	}
 	return out
+}
+
+// augNameFromIcon: ".../Icons/Pentakill_small.png" -> "Pentakill", "Back_To_Basics_small.png" -> "Back To Basics".
+// Blank if there's nothing usable, so the window falls back to "Augment <id>".
+func augNameFromIcon(icon string) string {
+	base := icon[strings.LastIndex(icon, "/")+1:]
+	base = strings.TrimSuffix(strings.TrimSuffix(base, ".png"), "_small")
+	return strings.TrimSpace(strings.ReplaceAll(base, "_", " "))
 }
 
 // handleStatic serves item, summoner-spell and rune names/icons, fetched from the client

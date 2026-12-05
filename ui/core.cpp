@@ -103,6 +103,8 @@ struct Tex {
     std::vector<unsigned char> rgba;
     int w = 0, h = 0;
     ID3D11ShaderResourceView* srv = nullptr;
+    std::chrono::steady_clock::time_point failedAt;
+    int tries = 0; // failed downloads so far, for the back-off
 };
 static ID3D11Device* device;
 static std::mutex texMu;
@@ -116,8 +118,14 @@ ImTextureID image(const std::string& path) {
     {
         std::lock_guard<std::mutex> l(texMu);
         auto& slot = textures[path];
-        if (!slot) {
+        // a failed download (League client not up yet, or restarting) is tried again after 10 s, 20 s, 40 s ... up to
+        // 5 min, instead of staying broken until LoL Stats restarts
+        int wait = slot ? std::min(300, 10 << std::min(slot->tries, 5)) : 0;
+        bool retry = slot && slot->state == Tex::Failed && std::chrono::steady_clock::now() - slot->failedAt > std::chrono::seconds(wait);
+        if (!slot || retry) {
+            int tries = slot ? slot->tries + 1 : 0;
             slot = std::make_shared<Tex>();
+            slot->tries = tries;
             t = slot;
         } else {
             return slot->state == Tex::Ready ? (ImTextureID)slot->srv : 0;
@@ -133,7 +141,7 @@ ImTextureID image(const std::string& path) {
             t->w = w, t->h = h, t->state = Tex::Decoded;
             stbi_image_free(px);
         } else {
-            t->state = Tex::Failed;
+            t->state = Tex::Failed, t->failedAt = std::chrono::steady_clock::now();
         }
     });
     return 0;
@@ -174,6 +182,7 @@ void imagesUpload() {
             tex->Release();
         }
         t->state = t->srv ? Tex::Ready : Tex::Failed;
+        t->failedAt = std::chrono::steady_clock::now();
         t->rgba.clear();
         t->rgba.shrink_to_fit();
     }

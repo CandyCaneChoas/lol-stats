@@ -212,3 +212,16 @@ func TestModeAverages(t *testing.T) {
 		t.Fatalf("averages = %+v", a)
 	}
 }
+
+func TestAugNameFromIcon(t *testing.T) {
+	for in, want := range map[string]string{
+		"/lol-game-data/assets/ASSETS/UX/Kiwi/Augments/Icons/Pentakill_small.png": "Pentakill",
+		"/x/Back_To_Basics_small.png": "Back To Basics",
+		"Plain.png":                   "Plain",
+		"":                            "",
+	} {
+		if got := augNameFromIcon(in); got != want {
+			t.Errorf("augNameFromIcon(%q) = %q, want %q", in, got, want)
+		}
+	}
+}

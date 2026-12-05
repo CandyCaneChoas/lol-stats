@@ -254,6 +254,8 @@ static std::string dataPath() {
     }
     return p;
 }
+static std::string dataFor; // whose data the request in flight asks for, so a late answer is never shown under someone else's name
+static void loadData() { dataFor = player, dataReq = fetch(dataPath()); }
 
 // Instant start: the last good /api/data answer for your own account is kept in lastdata.json, so the
 // window opens on it right away and swaps in fresh data as soon as the client answers.
@@ -283,10 +285,15 @@ static void poll() {
         json j = json::parse(f, nullptr, false);
         if (j.is_object() && j.contains("summoner")) D = myD = j, buildRows(), myReal = real, renderAt = t, fromCache = true;
     }
-    if (!dataReq && t >= nextLoad) dataReq = fetch(dataPath());
+    if (!dataReq && t >= nextLoad) loadData();
     if (dataReq && dataReq->ready()) {
         const Resp& r = dataReq->resp;
         json j = r.data();
+        if (dataFor != player) { // you looked someone else up while this was loading: drop it and ask for them
+            dataReq.reset();
+            loadData();
+            return;
+        }
         if (r.status == 200 && j.is_object()) {
             if (r.body != lastBody) {
                 if (player.empty() && shown.empty() && !D.is_null()) { // same account as before: did the rank go up?
@@ -423,14 +430,20 @@ static void muted(const char* fmt, ...) {
     ImGui::PopStyleColor();
     va_end(ap);
 }
+static void shadowText(ImFont* f, ImVec4 col, const char* text) { // a soft dark halo, so text stays readable over the bright galaxy
+    ImVec2 p = ImGui::GetCursorScreenPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    for (ImVec2 d : {ImVec2(1, 1), ImVec2(-1, 1), ImVec2(1, -1), ImVec2(-1, -1), ImVec2(0, 2)})
+        dl->AddText(f, f->LegacySize, ImVec2(p.x + d.x, p.y + d.y), IM_COL32(0, 0, 0, 150), text);
+    dl->AddText(f, f->LegacySize, p, U(col), text);
+    ImGui::Dummy(f->CalcTextSizeA(f->LegacySize, FLT_MAX, 0, text));
+}
 static void heading(const char* text, const std::string& small = "") {
-    ImGui::PushFont(fH2);
-    ImGui::TextUnformatted(text);
-    ImGui::PopFont();
+    shadowText(fH2, TEXT, text);
     if (!small.empty()) {
         ImGui::SameLine();
         ImGui::SetCursorPosY(ImGui::GetCursorPosY() + 6);
-        muted("%s", small.c_str());
+        shadowText(fBody, MUTED, small.c_str());
     }
 }
 static void textCol(ImVec4 c, const std::string& s) {
@@ -583,7 +596,7 @@ static float hash(int i, int salt) { unsigned x = i * 374761393u + salt * 668265
 // very slowly, twinkles the brightest stars and sends the odd shooting star; all of that stops when Windows
 // animations are off.
 namespace gx {
-constexpr int VERSION = 1; // bump when the picture changes so old caches are ignored
+constexpr int VERSION = 2; // bump when the picture changes so old caches are ignored
 static inline uint32_t h2(int x, int y, uint32_t s) {
     uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u + s * 2246822519u;
     h = (h ^ (h >> 13)) * 1274126177u;
@@ -672,7 +685,7 @@ static bool render(std::vector<unsigned char>& out, int W, int H) {
                     float disk = expf(-r / 0.30f) * smooth(1.9f, 0.7f, r);
                     float light = disk * (0.07f + 2.6f * arm * (0.25f + clouds * 1.1f) * (0.6f + 0.8f * grain)) * smooth(0.0f, 0.08f, r);
                     float rb = sqrtf(gx_ * gx_ + gy_ * gy_ * 0.30f);
-                    float core = expf(-powf(rb / 0.022f, 0.8f)) * 4.0f, bulge = expf(-powf(rb / 0.09f, 0.9f)) * 0.9f, halo = expf(-r / 0.9f) * 0.05f;
+                    float core = expf(-powf(rb / 0.022f, 0.8f)) * 2.6f, bulge = expf(-powf(rb / 0.09f, 0.9f)) * 0.9f, halo = expf(-r / 0.9f) * 0.05f;
                     V3 gc = mix(coreGold, armBlue, smooth(0.06f, 0.55f, r));
                     // dust lanes: dark, reddish-brown filaments hugging the inner edge of the arms
                     float lane = powf(0.5f + 0.5f * cosf(2 * (psi + wob) - 0.85f), 4.0f);
@@ -794,6 +807,8 @@ static void drawBackground() {
             fclose(f);
             std::error_code ec;
             std::filesystem::rename(cache.wstring() + L".tmp", cache, ec);
+            for (const auto& e : std::filesystem::directory_iterator(cache.parent_path(), ec)) // older versions or other screen sizes
+                if (e.path().filename().wstring().rfind(L"galaxy-", 0) == 0 && e.path() != cache) std::filesystem::remove(e.path(), ec);
         }
         return true;
     });
@@ -867,7 +882,7 @@ static void lookup(std::string s) { // "" = back to yourself
     s.erase(s.find_last_not_of(' ') + 1);
     snprintf(searchBuf, sizeof searchBuf, "%s", s.c_str());
     player = s, lastBody.clear(), openGames.clear(), nextLoad = 0, renderAt = 0;
-    if (!dataReq) dataReq = fetch(dataPath());
+    if (!dataReq) loadData(); // if one is in flight, poll() sees it was for someone else and asks again
 }
 
 static void header() {
@@ -913,7 +928,7 @@ static void header() {
     if (ImGui::InputTextWithHint("##find", "Find a player: Name#TAG", searchBuf, sizeof searchBuf, ImGuiInputTextFlags_EnterReturnsTrue)) lookup(searchBuf);
     tip("Look up another player", "Type their Riot ID and press Enter. Clear the box and press Enter to go back to yourself.");
     ImGui::SameLine();
-    if (ImGui::Button(dataReq ? "Loading" : "Refresh") && !dataReq) dataReq = fetch(dataPath());
+    if (ImGui::Button(dataReq ? "Loading" : "Refresh") && !dataReq) loadData();
     ImGui::SameLine();
     if (button(overlayOn ? "Overlay: On" : "Overlay: Off", overlayOn)) toggleOverlay();
     tip("In-game overlay", "Shows CS/min, kill participation, KDA and vision on top of the game.");
@@ -995,6 +1010,7 @@ static void profileSection() {
         muted("%s", sub.c_str());
         if (xpTotal) muted("%s / %s XP  ·  %d%% of the way to level %d", fmtInt(xpSince).c_str(), fmtInt(xpTotal).c_str(), pct(xpSince, xpTotal), level + 1);
         ImGui::EndGroup();
+        float textRight = ImGui::GetItemRectMax().x; // the chips must stay right of the name and XP lines
 
         // chips on the right
         std::vector<std::pair<std::string, std::string>> chips;
@@ -1013,7 +1029,10 @@ static void profileSection() {
             for (const json& m : D["mastery"]) tot += num(m, "championPoints");
             chips.push_back({"Total mastery", compact(tot * e)});
         }
-        float cw = 128, x = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - chips.size() * (cw + 8);
+        float cw = 128, right = a.x + ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x;
+        size_t fit = (size_t)std::max(0.f, (right - textRight - 16) / (cw + 8)); // narrow window: show only the chips that fit
+        if (chips.size() > fit) chips.resize(fit);
+        float x = ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - chips.size() * (cw + 8);
         float y = ImGui::GetWindowHeight() - 66;
         for (size_t i = 0; i < chips.size(); i++) {
             ImVec2 q(a.x + x + i * (cw + 8), a.y + y);
@@ -1064,8 +1083,8 @@ static void rankedSection() {
     heading("Ranked");
     std::vector<json> qs;
     for (const json& q : arr(obj(D, "ranked"), "queues")) {
-        std::string qt = str(q, "queueType"), tier = str(q, "tier");
-        if ((QUEUE_NAMES.count(qt)) || (!tier.empty() && tier != "NONE" && qt.find("TFT") == std::string::npos)) qs.push_back(q);
+        // League's own queues only: the client also lists TFT and other Riot games' ladders (e.g. "JADE_..." with a "Salt" tier)
+        if (QUEUE_NAMES.count(str(q, "queueType"))) qs.push_back(q);
     }
     if (qs.empty()) {
         if (beginPanel("noranked", pageW)) muted("No ranked data this season.");
@@ -1401,6 +1420,7 @@ static void matchHistory(float w) {
         heading("Match history", src.empty() ? "" : std::to_string(list.size()) + " of " + std::to_string(src.size()) + " games  ·  click a game for details");
         // filter chips
         auto chip = [](const char* label, bool on) {
+            if (ImGui::GetContentRegionAvail().x < ImGui::CalcTextSize(label).x + ImGui::GetStyle().FramePadding.x * 2) ImGui::NewLine(); // wrap
             ImGui::PushStyleColor(ImGuiCol_Button, on ? U(T().accent, 0.85f) : U(P(0.6f)));
             ImGui::PushStyleColor(ImGuiCol_ButtonHovered, U(T().accent, on ? 1.f : 0.35f));
             ImGui::PushStyleColor(ImGuiCol_Text, on ? rgb(0x10141c) : TEXT);
@@ -1417,6 +1437,7 @@ static void matchHistory(float w) {
         for (int i = 0; i < 3; i++) if (chip(RES[i], mhResult == i)) mhResult = i, mhLimit = 20;
         std::map<std::string, int> champsSeen;
         for (const Row& r : src) champsSeen[champName(r.champ)] = r.champ;
+        if (ImGui::GetContentRegionAvail().x < 150) ImGui::NewLine();
         ImGui::SetNextItemWidth(150);
         if (ImGui::BeginCombo("##mhchamp", mhChamp ? champName(mhChamp).c_str() : "All champions")) {
             if (ImGui::Selectable("All champions", !mhChamp)) mhChamp = 0, mhLimit = 20;
@@ -2303,6 +2324,8 @@ static void reportCardWindow() {
         mk("Vision per minute", [&](const Row& x) { return pm(x.vision, x); }, true, 2),
         mk("Deaths", [](const Row& x) { return (double)x.de; }, false, 0),
     };
+    // modes without wards (ARAM, Mayhem, Arena): a vision row would only show a meaningless -100% and drag the grade down
+    std::erase_if(stats, [](const Stat& st) { return !strcmp(st.label, "Vision per minute") && st.avg < 0.1; });
     // grade: average of how each stat compares with your own norm
     double score = 0;
     int counted = 0;
@@ -2485,9 +2508,7 @@ static void drawShareCard(ImVec2 o, float W, float H) {
         bool ranked = !tier.empty() && tier != "NONE";
         ImVec4 tc = tierColor(tier);
         ImVec2 m(o.x + 200, o.y + 130);
-        ImVec2 dia[4] = {{m.x, m.y - 18}, {m.x + 18, m.y}, {m.x, m.y + 18}, {m.x - 18, m.y}};
-        dl->AddConvexPolyFilled(dia, 4, U(tc, 0.3f));
-        dl->AddPolyline(dia, 4, U(tc), ImDrawFlags_Closed, 2.f);
+        rankEmblem(dl, ImVec2(m.x - 2, m.y + 2), 22, ranked ? tier : "", div, 0.6f);
         bool noDiv = tier == "MASTER" || tier == "GRANDMASTER" || tier == "CHALLENGER" || div.empty() || div == "NA";
         std::string rk = ranked ? capWord(tier) + (noDiv ? "" : " " + div) + "  " + std::to_string((int)num(q, "leaguePoints")) + " LP" : "Unranked";
         dl->AddText(fBig, 28, ImVec2(m.x + 30, m.y - 16), U(tc), rk.c_str());
