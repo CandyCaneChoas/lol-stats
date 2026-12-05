@@ -14,6 +14,9 @@
 #include <chrono>
 #include <cmath>
 #include <filesystem>
+#include <thread>
+#include "stb_image.h"
+#include "stb_image_write.h"
 #include <fstream>
 #include <ctime>
 #include <map>
@@ -29,23 +32,11 @@
 struct Theme {
     const char* name;
     ImVec4 top, bottom, accent, glow;
-    bool light = false;
 };
 static ImVec4 rgb(unsigned v, float a = 1) { return ImVec4(((v >> 16) & 255) / 255.f, ((v >> 8) & 255) / 255.f, (v & 255) / 255.f, a); }
-static const Theme THEMES[] = {
-    {"Night", rgb(0x0a1428), rgb(0x010a13), rgb(0xc8aa6e), rgb(0x0ac8b9)},
-    {"Ember", rgb(0x24100a), rgb(0x0b0503), rgb(0xff9a3c), rgb(0xff4d2e)},
-    {"Spirit", rgb(0x062628), rgb(0x020c0d), rgb(0x5ee3c8), rgb(0x2f9bff)},
-    {"Void", rgb(0x1a0b2e), rgb(0x07030f), rgb(0xc77dff), rgb(0x7b2cff)},
-    {"Frost", rgb(0x0c1f33), rgb(0x040b14), rgb(0x9fdcff), rgb(0xe6f6ff)},
-    {"Crimson", rgb(0x2a0710), rgb(0x0c0205), rgb(0xff5a6e), rgb(0xffb35a)},
-    {"Poro", rgb(0x132a4a), rgb(0x07101f), rgb(0xffd27a), rgb(0xff8fb3)},
-    {"Daylight", rgb(0xf6f3ec), rgb(0xdde5ef), rgb(0x9a6b1f), rgb(0x2f7bd8), true},
-};
-static const char* MOTIONS[] = {"Calm", "Motes", "Pulse", "Storm", "Arcane", "Hype", "Nebula", "Starfield", "Gold dust"};
-enum { M_CALM, M_MOTES, M_PULSE, M_STORM, M_ARCANE, M_HYPE, M_NEBULA, M_STARFIELD, M_GOLDDUST };
-static int themeIdx = 0, motionIdx = 1;
-static const Theme& T() { return THEMES[themeIdx]; }
+// One look: a deep galaxy with gold trim on the panels.
+static const Theme LOOK = {"Deep galaxy", rgb(0x0b1a2e), rgb(0x02060d), rgb(0xc8aa6e), rgb(0x7fb4ff)};
+static const Theme& T() { return LOOK; }
 
 static const ImVec4 WIN = rgb(0x3e9cff), LOSS = rgb(0xe8505b), REMAKE = rgb(0x7f8893);
 static ImVec4 TEXT = rgb(0xf0e6d2), MUTED = rgb(0xa09b8c), PANEL = rgb(0x0a0f1a); // follow the theme (applyLook)
@@ -76,16 +67,14 @@ static std::wstring prefsPath() {
     CreateDirectoryW(out.c_str(), nullptr);
     return out + L"\\ui.json";
 }
-static json prefs = json::object(); // theme, motion, goals, tiltNudge
+static json prefs = json::object(); // goals, tiltNudge
 static void loadPrefs() {
     std::ifstream f{std::filesystem::path(prefsPath())};
     json j = json::parse(f, nullptr, false);
     if (j.is_object()) prefs = j;
-    themeIdx = std::clamp((int)num(prefs, "theme", 0), 0, (int)IM_ARRAYSIZE(THEMES) - 1);
-    motionIdx = std::clamp((int)num(prefs, "motion", 1), 0, (int)IM_ARRAYSIZE(MOTIONS) - 1);
 }
 static void savePrefs() {
-    prefs["theme"] = themeIdx, prefs["motion"] = motionIdx;
+    prefs.erase("theme"), prefs.erase("motion"); // from before there was one look
     std::ofstream(std::filesystem::path(prefsPath())) << prefs.dump();
 }
 
@@ -459,41 +448,29 @@ static void tip(const std::string& title, const std::string& body = "") {
     ImGui::EndTooltip();
 }
 
-static int panelCount = 0; // per frame, so the Pulse effect can ripple across panels
+static int panelCount = 0; // per frame, so the light sweep is staggered across panels
 static bool beginPanel(const char* id, float w, float h = 0, ImVec4 tint = ImVec4(0, 0, 0, 0)) {
-    float border = 0.28f;
-    if (motionIdx == M_PULSE && !reduceMotion()) border = 0.25f + 0.35f * (0.5f + 0.5f * sinf((float)now() * 2.4f - panelCount * 0.5f)); // slow heartbeat glow
     panelCount++;
-    ImVec4 bg = ImVec4(PANEL.x + tint.x * 0.12f, PANEL.y + tint.y * 0.12f, PANEL.z + tint.z * 0.12f, T().light ? 0.86f : 0.78f);
+    ImVec4 bg = ImVec4(PANEL.x + tint.x * 0.12f, PANEL.y + tint.y * 0.12f, PANEL.z + tint.z * 0.12f, 0.74f);
     ImGui::PushStyleColor(ImGuiCol_ChildBg, bg);
-    ImGui::PushStyleColor(ImGuiCol_Border, U(T().accent, border));
+    ImGui::PushStyleColor(ImGuiCol_Border, U(T().accent, 0.26f));
     bool open = ImGui::BeginChild(id, ImVec2(w, h), ImGuiChildFlags_Borders | ImGuiChildFlags_AlwaysUseWindowPadding | (h == 0 ? ImGuiChildFlags_AutoResizeY : 0),
                                   ImGuiWindowFlags_NoScrollbar | ImGuiWindowFlags_NoScrollWithMouse);
     return open;
 }
 static void endPanel() {
-    // Arcane: a soft band of light sweeping across. Hype: a spark racing around the border. (Slow, never flashing.)
-    if ((motionIdx == M_ARCANE || motionIdx == M_HYPE) && !reduceMotion()) {
-        ImDrawList* dl = ImGui::GetWindowDrawList();
-        ImVec2 a = ImGui::GetWindowPos(), sz = ImGui::GetWindowSize();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    ImVec2 a = ImGui::GetWindowPos(), sz = ImGui::GetWindowSize();
+    // gold top edge, brightest in the middle, like light catching the trim
+    ImU32 g0 = U(T().accent, 0), g1 = U(T().accent, 0.75f);
+    dl->AddRectFilledMultiColor(ImVec2(a.x + 8, a.y), ImVec2(a.x + sz.x / 2, a.y + 1.5f), g0, g1, g1, g0);
+    dl->AddRectFilledMultiColor(ImVec2(a.x + sz.x / 2, a.y), ImVec2(a.x + sz.x - 8, a.y + 1.5f), g1, g0, g0, g1);
+    if (!reduceMotion()) { // a soft band of teal light drifting across every ~15 s (slow, never flashing)
         float t = (float)now(), i = (float)panelCount;
-        if (motionIdx == M_ARCANE) {
-            float x = a.x + (fmodf(t * 0.12f + i * 0.17f, 1.8f) - 0.4f) * sz.x, w = std::max(60.f, sz.x * 0.12f);
-            ImU32 c0 = U(ImVec4(1, 1, 1, 0)), c1 = U(ImVec4(1, 1, 1, T().light ? 0.18f : 0.07f));
-            dl->AddRectFilledMultiColor(ImVec2(x - w, a.y), ImVec2(x, a.y + sz.y), c0, c1, c1, c0);
-            dl->AddRectFilledMultiColor(ImVec2(x, a.y), ImVec2(x + w, a.y + sz.y), c1, c0, c0, c1);
-        } else {
-            float L = 2 * (sz.x + sz.y), head = fmodf(t * 260 + i * 137, L);
-            auto at = [&](float d) { // point d pixels along the border, clockwise from the top-left
-                d = fmodf(d + L, L);
-                if (d < sz.x) return ImVec2(a.x + d, a.y);
-                if ((d -= sz.x) < sz.y) return ImVec2(a.x + sz.x, a.y + d);
-                if ((d -= sz.y) < sz.x) return ImVec2(a.x + sz.x - d, a.y + sz.y);
-                return ImVec2(a.x, a.y + sz.y - (d - sz.x));
-            };
-            for (int k = 0; k < 24; k++) // a tail that fades out behind the spark
-                dl->AddLine(at(head - k * 5), at(head - k * 5 - 5), U(T().accent, 0.9f * (1 - k / 24.f)), 2.5f);
-        }
+        float x = a.x + (fmodf(t * 0.11f + i * 0.17f, 1.8f) - 0.4f) * sz.x, w = std::max(60.f, sz.x * 0.12f);
+        ImU32 c0 = U(T().glow, 0), c1 = U(T().glow, 0.045f);
+        dl->AddRectFilledMultiColor(ImVec2(x - w, a.y), ImVec2(x, a.y + sz.y), c0, c1, c1, c0);
+        dl->AddRectFilledMultiColor(ImVec2(x, a.y), ImVec2(x + w, a.y + sz.y), c1, c0, c0, c1);
     }
     ImGui::EndChild();
     ImGui::PopStyleColor(2);
@@ -597,119 +574,269 @@ static void augLink(int id) { // an augment's name that opens its page
 
 static float hash(int i, int salt) { unsigned x = i * 374761393u + salt * 668265263u; x = (x ^ (x >> 13)) * 1274126177u; return (x & 0xffff) / 65535.f; }
 
-static void drawPoro(ImDrawList* dl, ImVec2 c, float s, float t) {
-    float hop = fabsf(sinf(t * 3.1f)) * s * 0.5f, squash = 1 + 0.12f * cosf(t * 6.2f);
-    c.y -= hop;
-    ImU32 fur = IM_COL32(245, 245, 250, 230), shade = IM_COL32(205, 210, 225, 230);
-    dl->AddEllipseFilled(ImVec2(c.x, c.y + s * 0.95f + hop), ImVec2(s * 0.8f, s * 0.15f), IM_COL32(0, 0, 0, 60)); // shadow
-    dl->AddEllipseFilled(c, ImVec2(s * squash, s / squash), shade);
-    dl->AddEllipseFilled(ImVec2(c.x, c.y - s * 0.06f), ImVec2(s * 0.94f * squash, s * 0.9f / squash), fur);
-    dl->AddTriangleFilled(ImVec2(c.x - s * 0.55f, c.y - s * 0.7f), ImVec2(c.x - s * 0.15f, c.y - s * 0.8f), ImVec2(c.x - s * 0.5f, c.y - s * 1.15f), shade); // horns
-    dl->AddTriangleFilled(ImVec2(c.x + s * 0.55f, c.y - s * 0.7f), ImVec2(c.x + s * 0.15f, c.y - s * 0.8f), ImVec2(c.x + s * 0.5f, c.y - s * 1.15f), shade);
-    for (int e = -1; e <= 1; e += 2) {
-        dl->AddCircleFilled(ImVec2(c.x + e * s * 0.32f, c.y - s * 0.15f), s * 0.16f, IM_COL32(25, 30, 45, 255));
-        dl->AddCircleFilled(ImVec2(c.x + e * s * 0.28f, c.y - s * 0.2f), s * 0.05f, IM_COL32(255, 255, 255, 255));
-    }
-    dl->AddEllipseFilled(ImVec2(c.x, c.y + s * 0.2f), ImVec2(s * 0.16f, s * 0.1f), IM_COL32(60, 25, 35, 255)); // mouth
-    dl->AddEllipseFilled(ImVec2(c.x, c.y + s * 0.32f), ImVec2(s * 0.1f, s * 0.12f + s * 0.04f * sinf(t * 6.2f)), IM_COL32(255, 120, 150, 255)); // tongue
+// ---------- the background: a deep-space galaxy ----------
+// Rendered once, pixel by pixel, at the screen's full resolution (so a 4K screen gets 4K detail), on background
+// threads, and cached as a PNG in %APPDATA%\LoLStats so later starts are instant. Layers: faint deep-space nebula
+// with dark dust, a large tilted spiral galaxy (glowing core, two arms broken into clumps, dark dust lanes, pink
+// star-forming knots and blue young clusters, thousands of resolved stars), a few far-off galaxies, and a field of
+// stars with real colours, soft glows and diffraction spikes on the bright ones. Each frame only pans the picture
+// very slowly, twinkles the brightest stars and sends the odd shooting star; all of that stops when Windows
+// animations are off.
+namespace gx {
+constexpr int VERSION = 1; // bump when the picture changes so old caches are ignored
+static inline uint32_t h2(int x, int y, uint32_t s) {
+    uint32_t h = (uint32_t)x * 374761393u + (uint32_t)y * 668265263u + s * 2246822519u;
+    h = (h ^ (h >> 13)) * 1274126177u;
+    return h ^ (h >> 16);
 }
+static inline float rnd(int x, int y, uint32_t s) { return (h2(x, y, s) & 0xffffff) / 16777215.f; }
+static float vnoise(float x, float y, uint32_t s) {
+    float fx0 = floorf(x), fy0 = floorf(y);
+    int xi = (int)fx0, yi = (int)fy0;
+    float fx = x - fx0, fy = y - fy0, u = fx * fx * (3 - 2 * fx), v = fy * fy * (3 - 2 * fy);
+    float a = rnd(xi, yi, s), b = rnd(xi + 1, yi, s), c = rnd(xi, yi + 1, s), d = rnd(xi + 1, yi + 1, s);
+    return a + (b - a) * u + (c - a) * v + (a - b - c + d) * u * v;
+}
+static float fbm(float x, float y, uint32_t s, int oct = 6) { // 0..~1; each octave rotated so no grid shows
+    float sum = 0, amp = 0.5f;
+    for (int i = 0; i < oct; i++) {
+        sum += amp * vnoise(x, y, s + i * 101);
+        float nx = 1.6f * x - 1.2f * y + 5.2f, ny = 1.2f * x + 1.6f * y - 1.3f;
+        x = nx, y = ny, amp *= 0.5f;
+    }
+    return sum / (1 - powf(0.5f, (float)oct));
+}
+static inline float smooth(float a, float b, float x) { float t = std::clamp((x - a) / (b - a), 0.f, 1.f); return t * t * (3 - 2 * t); }
+struct V3 { float r, g, b; };
+static inline V3 mix(V3 a, V3 b, float t) { return {a.r + (b.r - a.r) * t, a.g + (b.g - a.g) * t, a.b + (b.b - a.b) * t}; }
+struct Star { float x, y, b; V3 c; };
+static V3 starColor(float t) { // blue-white -> white -> yellow -> orange, weighted toward white like a real sky
+    if (t < 0.25f) return mix({0.62f, 0.74f, 1.0f}, {0.9f, 0.94f, 1.0f}, t / 0.25f);
+    if (t < 0.7f) return mix({0.9f, 0.94f, 1.0f}, {1.0f, 0.95f, 0.85f}, (t - 0.25f) / 0.45f);
+    return mix({1.0f, 0.95f, 0.85f}, {1.0f, 0.72f, 0.48f}, (t - 0.7f) / 0.3f);
+}
+static std::vector<Star> stars(int W, int H) { // the star field, the same every time for a given size
+    std::vector<Star> v;
+    int n = W * H / 330;
+    v.reserve(n);
+    for (int i = 0; i < n; i++) {
+        float u = rnd(i, 1, 7), b = std::min(6.f, 0.045f * powf(1 / (u + 0.0015f), 0.72f));
+        v.push_back({rnd(i, 2, 7) * W, rnd(i, 3, 7) * H, b, starColor(rnd(i, 4, 7))});
+    }
+    return v;
+}
+// Where the galaxy sits, in units of the picture's height.
+struct Geo { float cx, cy, S, ca, sa, incl; };
+static Geo geo(int W, int H) { float a = -0.42f; return {W * 0.62f, H * 0.44f, H * 0.70f, cosf(a), sinf(a), 0.46f}; }
+
+static bool render(std::vector<unsigned char>& out, int W, int H) {
+    std::vector<float> acc((size_t)W * H * 3, 0.f);
+    Geo g = geo(W, H);
+    const V3 armBlue{0.58f, 0.70f, 1.0f}, coreGold{1.0f, 0.80f, 0.52f}, pink{1.0f, 0.32f, 0.62f}, young{0.50f, 0.68f, 1.0f};
+    const V3 nebA{0.30f, 0.10f, 0.55f}, nebB{0.04f, 0.30f, 0.46f}, nebC{0.55f, 0.08f, 0.30f};
+    auto rows = [&](int y0, int y1) {
+        for (int y = y0; y < y1; y++)
+            for (int x = 0; x < W; x++) {
+                float u = x / (float)H, v = y / (float)H;
+                // deep space: a dark blue-violet floor, slightly lighter toward the galaxy
+                V3 c{0.004f, 0.006f, 0.018f};
+                // faint nebula: domain-warped clouds in violet / teal / rose, eaten into by dark dust
+                float wx = fbm(u * 1.3f, v * 1.3f, 11, 4), wy = fbm(u * 1.3f + 7.1f, v * 1.3f - 2.4f, 12, 4);
+                float n1 = fbm(u * 1.8f + 2.2f * wx, v * 1.8f + 2.2f * wy, 13);
+                float neb = powf(smooth(0.30f, 0.85f, n1), 2.2f);
+                float hue = fbm(u * 0.9f + 3.0f, v * 0.9f, 14, 3);
+                V3 nc = hue < 0.5f ? mix(nebA, nebB, smooth(0.3f, 0.5f, hue)) : mix(nebB, nebC, smooth(0.5f, 0.72f, hue));
+                float fil = fbm(u * 7 + wx * 3, v * 7 + wy * 3, 15, 5); // fine filaments inside the clouds
+                neb *= 0.55f + 0.9f * fil;
+                float dark = smooth(0.40f, 0.85f, fbm(u * 2.4f - 4, v * 2.4f + 1, 16, 4));
+                neb *= 1 - 0.85f * dark;
+                c.r += nc.r * neb * 0.9f, c.g += nc.g * neb * 0.9f, c.b += nc.b * neb * 0.9f;
+
+                // the spiral galaxy, tilted and seen at an angle
+                float px = (x - g.cx) / g.S, py = (y - g.cy) / g.S;
+                float gx_ = px * g.ca + py * g.sa, gy_ = (-px * g.sa + py * g.ca) / g.incl;
+                float r = sqrtf(gx_ * gx_ + gy_ * gy_) + 1e-5f;
+                if (r < 2.6f) {
+                    // "swirled" coordinates: rotating each point by ln(r)/k turns the spiral arms into straight rays,
+                    // so noise sampled there stretches along the arms like real star clouds and dust
+                    const float k = 0.42f;
+                    float sw = -logf(r + 0.02f) / k, cs = cosf(sw), sn = sinf(sw);
+                    float qx = gx_ * cs - gy_ * sn, qy = gx_ * sn + gy_ * cs;
+                    float psi = atan2f(qy, qx); // the same all along one arm
+                    float wob = 0.55f * (fbm(qx * 2.2f, qy * 2.2f, 21, 4) - 0.5f);
+                    float a1 = powf(0.5f + 0.5f * cosf(2 * (psi + wob)), 4.5f);                 // two main arms
+                    float a2 = powf(0.5f + 0.5f * cosf(5 * (psi + wob * 1.6f) + 1.3f), 4.0f);  // spurs and feathers
+                    float arm = a1 + 0.35f * a2 * smooth(0.15f, 0.5f, r);
+                    float clouds = 0.6f * fbm(qx * 9, qy * 9, 22, 6) + 0.4f * fbm(gx_ * 12, gy_ * 12, 30, 5); // star clouds: some along the arms, some round
+                    float grain = fbm(gx_ * 45, gy_ * 45, 29, 4);  // fine mottling
+                    float disk = expf(-r / 0.30f) * smooth(1.9f, 0.7f, r);
+                    float light = disk * (0.07f + 2.6f * arm * (0.25f + clouds * 1.1f) * (0.6f + 0.8f * grain)) * smooth(0.0f, 0.08f, r);
+                    float rb = sqrtf(gx_ * gx_ + gy_ * gy_ * 0.30f);
+                    float core = expf(-powf(rb / 0.022f, 0.8f)) * 4.0f, bulge = expf(-powf(rb / 0.09f, 0.9f)) * 0.9f, halo = expf(-r / 0.9f) * 0.05f;
+                    V3 gc = mix(coreGold, armBlue, smooth(0.06f, 0.55f, r));
+                    // dust lanes: dark, reddish-brown filaments hugging the inner edge of the arms
+                    float lane = powf(0.5f + 0.5f * cosf(2 * (psi + wob) - 0.85f), 4.0f);
+                    float dfil = fbm(qx * 14, qy * 14, 23, 6);
+                    float dust = (lane * 1.6f + 0.5f) * smooth(0.45f, 0.75f, dfil) * smooth(0.02f, 0.10f, r) * expf(-r / 0.8f) * 2.6f;
+                    float lr = light + bulge * 0.7f + halo;
+                    c.r += gc.r * lr * expf(-dust * 0.7f) + core * 1.0f;
+                    c.g += gc.g * lr * expf(-dust * 0.9f) + core * 0.93f;
+                    c.b += gc.b * lr * expf(-dust * 1.2f) + core * 0.82f;
+                    // star-forming knots (pink) and young clusters (blue), only out on the arms
+                    float on = a1 * disk * smooth(0.10f, 0.25f, r);
+                    float k1 = std::max(0.f, fbm(gx_ * 60, gy_ * 60 * 0.6f, 24, 4) - 0.63f) * 7.0f; // round knots, not streaks
+                    float k2 = std::max(0.f, fbm(gx_ * 85, gy_ * 85 * 0.6f, 25, 3) - 0.64f) * 6.5f;
+                    c.r += (pink.r * k1 * k1 + young.r * k2 * k2) * on * 2.6f;
+                    c.g += (pink.g * k1 * k1 + young.g * k2 * k2) * on * 2.6f;
+                    c.b += (pink.b * k1 * k1 + young.b * k2 * k2) * on * 2.6f;
+                    // resolved stars: single bright pixels that follow the galaxy's light
+                    float dens = std::min(1.f, light * 0.6f + bulge * 0.15f);
+                    if (rnd(x, y, 26) < dens * 0.07f) {
+                        V3 sc = starColor(rnd(x, y, 27) * (r < 0.15f ? 1.0f : 0.55f));
+                        float sb = 0.2f + 0.7f * rnd(x, y, 28);
+                        c.r += sc.r * sb, c.g += sc.g * sb, c.b += sc.b * sb;
+                    }
+                }
+                // a dense field of faint, unresolved background stars
+                if (rnd(x, y, 35) < 0.02f) {
+                    V3 sc = starColor(rnd(x, y, 36));
+                    float sb = 0.03f + 0.10f * rnd(x, y, 37);
+                    c.r += sc.r * sb, c.g += sc.g * sb, c.b += sc.b * sb;
+                }
+                // a few small, far-off galaxies
+                for (int k = 0; k < 9; k++) {
+                    float fx = rnd(k, 1, 31) * W, fy = rnd(k, 2, 31) * H, fs = (2.5f + 6 * rnd(k, 3, 31)) * H / 1440.f, fa = rnd(k, 4, 31) * 3.14f;
+                    float dx = x - fx, dy = y - fy, ax = (dx * cosf(fa) + dy * sinf(fa)) / fs, ay = (-dx * sinf(fa) + dy * cosf(fa)) / (fs * (0.3f + 0.5f * rnd(k, 5, 31)));
+                    float d2 = ax * ax + ay * ay;
+                    if (d2 < 30) { float f = expf(-d2) * 0.35f; c.r += f, c.g += f * 0.88f, c.b += f * 0.75f; }
+                }
+                float* o = &acc[((size_t)y * W + x) * 3];
+                o[0] = c.r, o[1] = c.g, o[2] = c.b;
+            }
+    };
+    int nt = std::max(2u, std::thread::hardware_concurrency() / 2), step = (H + nt - 1) / nt;
+    std::vector<std::thread> th;
+    for (int i = 0; i < nt; i++) th.emplace_back(rows, i * step, std::min(H, (i + 1) * step));
+    for (auto& t : th) t.join();
+
+    // the star field: soft round stars, a faint halo on brighter ones, diffraction spikes on the brightest
+    auto add = [&](int x, int y, V3 c, float a) {
+        if (x < 0 || y < 0 || x >= W || y >= H || a <= 0) return;
+        float* o = &acc[((size_t)y * W + x) * 3];
+        o[0] += c.r * a, o[1] += c.g * a, o[2] += c.b * a;
+    };
+    float px = H / 1440.f; // star sizes grow with the picture, so 4K isn't just smaller dots
+    for (const Star& s : stars(W, H)) {
+        float sig = (0.5f + 0.45f * logf(1 + s.b * 3)) * px, R = sig * 3.2f + 1;
+        for (int y = (int)(s.y - R); y <= (int)(s.y + R); y++)
+            for (int x = (int)(s.x - R); x <= (int)(s.x + R); x++) {
+                float d2 = ((x + 0.5f - s.x) * (x + 0.5f - s.x) + (y + 0.5f - s.y) * (y + 0.5f - s.y));
+                add(x, y, s.c, s.b * expf(-d2 / (2 * sig * sig)) * 0.9f);
+            }
+        if (s.b > 0.6f) { // halo
+            float hs = sig * 5, HR = hs * 2.5f;
+            for (int y = (int)(s.y - HR); y <= (int)(s.y + HR); y++)
+                for (int x = (int)(s.x - HR); x <= (int)(s.x + HR); x++) {
+                    float d2 = (x - s.x) * (x - s.x) + (y - s.y) * (y - s.y);
+                    add(x, y, s.c, s.b * 0.035f * expf(-d2 / (2 * hs * hs)));
+                }
+        }
+        if (s.b > 3.4f) { // four-point spikes, only on the very brightest
+            int L = (int)(s.b * 11 * px);
+            for (int k = 1; k <= L; k++) {
+                float a = s.b * 0.22f * powf(1 - k / (float)L, 2.2f);
+                add((int)s.x + k, (int)s.y, s.c, a), add((int)s.x - k, (int)s.y, s.c, a);
+                add((int)s.x, (int)s.y + k, s.c, a), add((int)s.x, (int)s.y - k, s.c, a);
+            }
+        }
+    }
+    // tone map (soft highlights, no clipping), a touch of contrast, then dither so the dark gradients never band
+    out.resize((size_t)W * H * 4);
+    for (size_t i = 0, n = (size_t)W * H; i < n; i++) {
+        for (int k = 0; k < 3; k++) {
+            float v = 1 - expf(-acc[i * 3 + k] * 1.35f);
+            v = powf(v, 0.92f) * 255 + rnd((int)(i % W), (int)(i / W), 40 + k) - 0.5f;
+            out[i * 4 + k] = (unsigned char)std::clamp(v, 0.f, 255.f);
+        }
+        out[i * 4 + 3] = 255;
+    }
+    return true;
+}
+} // namespace gx
 
 static void drawBackground() {
     ImDrawList* dl = ImGui::GetBackgroundDrawList();
     ImVec2 sz = ImGui::GetIO().DisplaySize;
-    float t = (float)now();
     bool calm = reduceMotion();
-    dl->AddRectFilledMultiColor(ImVec2(0, 0), sz, U(T().top), U(T().top), U(T().bottom), U(T().bottom));
-    for (int i = 0; i < 12; i++) // soft glow in the top corner
-        dl->AddCircleFilled(ImVec2(sz.x * 0.85f, -sz.y * 0.1f), sz.y * (0.9f - i * 0.06f), U(T().glow, 0.008f), 64);
+    float t = calm ? 0 : (float)now();
+    dl->AddRectFilled(ImVec2(0, 0), sz, IM_COL32(2, 3, 9, 255)); // until the galaxy is ready (first start only)
 
-    if (themeIdx == 6) { // Poro: a little crowd hopping along the bottom
-        int n = std::max(4, (int)(sz.x / 220));
-        for (int i = 0; i < n; i++) {
-            float s = 22 + hash(i, 1) * 16, x = fmodf((i + 0.5f) / n * sz.x + (calm ? 0 : t * (14 + hash(i, 2) * 10)), sz.x + 80) - 40;
-            drawPoro(dl, ImVec2(x, sz.y - s - 10), s, calm ? 0 : t + hash(i, 3) * 6);
-        }
+    // the picture covers the whole screen plus a small margin, so it can drift without showing an edge
+    static int W = 0, H = 0;
+    if (!W) {
+        int sw = GetSystemMetrics(SM_CXSCREEN), sh = GetSystemMetrics(SM_CYSCREEN);
+        W = std::max(sw, (int)sz.x) * 106 / 100, H = std::max(sh, (int)sz.y) * 106 / 100;
     }
+    std::string key = "galaxy-v" + std::to_string(gx::VERSION) + "-" + std::to_string(W) + "x" + std::to_string(H);
+    ImTextureID tex = imageMade(key, [key, w = W, h = H](std::vector<unsigned char>& px, int& ow, int& oh) {
+        std::filesystem::path cache = std::filesystem::path(prefsPath()).replace_filename(std::wstring(key.begin(), key.end()) + L".png");
+        int cw, ch, n;
+        if (FILE* f = _wfopen(cache.c_str(), L"rb")) {
+            unsigned char* d = stbi_load_from_file(f, &cw, &ch, &n, 4);
+            fclose(f);
+            if (d && cw == w && ch == h) { px.assign(d, d + (size_t)w * h * 4), ow = w, oh = h; stbi_image_free(d); return true; }
+            if (d) stbi_image_free(d);
+        }
+        if (!gx::render(px, w, h)) return false;
+        ow = w, oh = h;
+        if (FILE* f = _wfopen((cache.wstring() + L".tmp").c_str(), L"wb")) { // write, then swap in, so a crash never leaves half a file
+            stbi_write_png_to_func([](void* ctx, void* data, int size) { fwrite(data, 1, size, (FILE*)ctx); }, f, w, h, 4, px.data(), w * 4);
+            fclose(f);
+            std::error_code ec;
+            std::filesystem::rename(cache.wstring() + L".tmp", cache, ec);
+        }
+        return true;
+    });
+    if (!tex) return;
+    static double readyAt = now();
+    float fade = std::min(1.f, (float)(now() - readyAt) / 1.5f);
+    // cover the window at 1:1 pixels (crisp), scaled up only if the window is bigger than the screen
+    float s = std::max({1.f, sz.x / (W * 0.94f), sz.y / (H * 0.94f)});
+    float vw = sz.x / s, vh = sz.y / s, mx = (W - vw) / 2, my = (H - vh) / 2;
+    float ox = mx + mx * 0.8f * sinf(t * 0.011f), oy = my + my * 0.8f * cosf(t * 0.008f); // a very slow drift
+    dl->AddImage(tex, ImVec2(0, 0), sz, ImVec2(ox / W, oy / H), ImVec2((ox + vw) / W, (oy + vh) / H), U(ImVec4(1, 1, 1, fade)));
     if (calm) return;
-    if (motionIdx == M_ARCANE) { // twinkling stars, each fading in and out over a few seconds
-        for (int i = 0; i < 48; i++) {
-            float a = 0.5f + 0.5f * sinf(t * (0.6f + hash(i, 11)) + i * 2.3f);
-            ImVec2 c(hash(i, 12) * sz.x, hash(i, 13) * sz.y);
-            float r = 1 + hash(i, 14) * 1.6f;
-            dl->AddCircleFilled(c, r, U(T().glow, a * 0.6f));
-            dl->AddLine(ImVec2(c.x - r * 3 * a, c.y), ImVec2(c.x + r * 3 * a, c.y), U(T().glow, a * 0.35f));
-            dl->AddLine(ImVec2(c.x, c.y - r * 3 * a), ImVec2(c.x, c.y + r * 3 * a), U(T().glow, a * 0.35f));
-        }
+
+    // twinkle: the brighter stars brighten and dim a little, each on its own slow rhythm
+    static std::vector<gx::Star> bright;
+    if (bright.empty()) {
+        for (const gx::Star& st : gx::stars(W, H)) if (st.b > 0.9f) bright.push_back(st);
     }
-    if (motionIdx == M_MOTES || themeIdx == 6) { // drifting motes
-        for (int i = 0; i < 34; i++) {
-            float speed = 14 + hash(i, 4) * 16, life = fmodf(t / speed + hash(i, 5), 1.f);
-            float x = hash(i, 6) * sz.x + sinf(t * 0.3f + i) * 40, y = sz.y * (1.1f - life * 1.2f);
-            float a = sinf(life * 3.14159f) * 0.55f;
-            ImVec4 c = themeIdx == 6 && i % 3 == 0 ? T().glow : T().accent;
-            dl->AddCircleFilled(ImVec2(x, y), 1.5f + hash(i, 7) * 2.2f, U(c, a));
-        }
+    for (size_t i = 0; i < bright.size(); i++) {
+        const gx::Star& st = bright[i];
+        ImVec2 p((st.x - ox) * s, (st.y - oy) * s);
+        if (p.x < -10 || p.y < -10 || p.x > sz.x + 10 || p.y > sz.y + 10) continue;
+        float tw = powf(0.5f + 0.5f * sinf(t * (0.5f + gx::rnd((int)i, 9, 3) * 1.8f) + i * 2.1f), 3);
+        float a = tw * std::min(1.f, st.b * 0.25f) * 0.55f * fade;
+        if (a < 0.02f) continue;
+        ImU32 c = U(ImVec4(st.c.r, st.c.g, st.c.b, 1), a);
+        float r = 1.2f + st.b * 0.6f;
+        dl->AddCircleFilled(p, r * 0.6f, c, 10);
+        dl->AddLine(ImVec2(p.x - r * 3, p.y), ImVec2(p.x + r * 3, p.y), U(ImVec4(st.c.r, st.c.g, st.c.b, 1), a * 0.5f));
+        dl->AddLine(ImVec2(p.x, p.y - r * 3), ImVec2(p.x, p.y + r * 3), U(ImVec4(st.c.r, st.c.g, st.c.b, 1), a * 0.5f));
     }
-    if (motionIdx == M_STORM) { // Storm: one strike every 7 seconds (a single flash, well under the 3-per-second limit)
-        float ph = fmodf(t, 7.f);
-        if (ph < 0.45f) {
-            float a = (1 - ph / 0.45f);
-            int strike = (int)(t / 7);
-            float x = sz.x * (0.2f + 0.6f * hash(strike, 8)), y = 0;
-            ImVec2 prev(x, y);
-            for (int s = 1; s <= 9; s++) {
-                ImVec2 nx(x + (hash(strike * 16 + s, 9) - 0.5f) * 90, sz.y * 0.07f * s);
-                dl->AddLine(prev, nx, U(T().glow, a * 0.9f), 3);
-                dl->AddLine(prev, nx, U(ImVec4(1, 1, 1, 1), a), 1.2f);
-                prev = nx, x = nx.x;
-            }
-            dl->AddRectFilled(ImVec2(0, 0), sz, U(T().glow, a * 0.10f));
+    // a shooting star every 13 s, each from a different spot
+    float ph = fmodf(t, 13.f);
+    if (ph < 0.9f) {
+        int k = (int)(t / 13);
+        float f = ph / 0.9f, a = sinf(f * 3.14159f);
+        ImVec2 s0(sz.x * (0.25f + 0.6f * hash(k, 71)), sz.y * 0.05f + sz.y * 0.25f * hash(k, 72));
+        ImVec2 d(-sz.x * 0.25f, sz.y * 0.12f), h(s0.x + d.x * f, s0.y + d.y * f);
+        for (int i = 0; i < 20; i++) {
+            float b = i / 20.f;
+            dl->AddLine(ImVec2(h.x - d.x * 0.12f * b, h.y - d.y * 0.12f * b), ImVec2(h.x - d.x * 0.12f * (b + 0.05f), h.y - d.y * 0.12f * (b + 0.05f)), U(ImVec4(1, 1, 1, 1), a * (1 - b) * 0.8f), 2.f * (1 - b) + 0.5f);
         }
-    }
-    // 4K backgrounds: star counts follow the screen's pixel count so a 4K screen gets ~4x the fine detail of 1080p
-    float px = ImGui::GetIO().DisplayFramebufferScale.x, area = sz.x * sz.y;
-    auto dot = [&](ImVec2 c, float r, ImU32 col) { // sub-pixel stars as tiny quads; real circles only when big enough to see the shape
-        if (r * px < 1.6f) dl->AddRectFilled(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), col);
-        else dl->AddCircleFilled(c, r, col, r > 3 ? 16 : 8);
-    };
-    if (motionIdx == M_NEBULA) { // slow drifting gas clouds over a dense twinkling star field
-        for (int k = 0; k < 5; k++) {
-            ImVec2 c(sz.x * (0.15f + 0.7f * hash(k, 21)) + sinf(t * 0.03f + k) * sz.x * 0.06f, sz.y * (0.2f + 0.6f * hash(k, 22)) + cosf(t * 0.025f + k * 2) * sz.y * 0.05f);
-            ImVec4 col = k % 2 ? T().glow : T().accent;
-            float R = sz.y * (0.35f + 0.25f * hash(k, 23));
-            for (int i = 0; i < 18; i++) dl->AddCircleFilled(ImVec2(c.x + sinf(i * 1.7f + k) * R * 0.25f, c.y + cosf(i * 2.3f + k) * R * 0.18f), R * (1 - i / 20.f), U(col, 0.013f), 96);
-        }
-        int n = (int)(area / 900);
-        for (int i = 0; i < n; i++) {
-            float tw = 0.55f + 0.45f * sinf(t * (0.4f + hash(i, 24) * 1.6f) + i);
-            float r = 0.35f + powf(hash(i, 25), 6) * 1.6f;
-            dot(ImVec2(hash(i, 26) * sz.x, hash(i, 27) * sz.y), r, U(i % 9 ? ImVec4(1, 1, 1, 1) : T().glow, tw * (0.25f + 0.6f * hash(i, 28))));
-        }
-    }
-    if (motionIdx == M_STARFIELD) { // three parallax layers flying past slowly
-        int n = (int)(area / 1400);
-        for (int i = 0; i < n; i++) {
-            int layer = i % 3;
-            float speed = 4.f + layer * 9.f, x = fmodf(hash(i, 31) * sz.x + t * speed, sz.x);
-            float r = 0.3f + layer * 0.45f + hash(i, 32) * 0.4f;
-            dot(ImVec2(x, hash(i, 33) * sz.y), r, U(ImVec4(1, 1, 1, 1), 0.2f + layer * 0.22f));
-            if (layer == 2 && i % 5 == 0) dl->AddLine(ImVec2(x - r * 10, hash(i, 33) * sz.y), ImVec2(x, hash(i, 33) * sz.y), U(T().glow, 0.18f), r); // speed streak
-        }
-    }
-    if (motionIdx == M_GOLDDUST) { // fine gold flecks falling and catching the light
-        int n = (int)(area / 2200);
-        ImVec4 gold = T().light ? T().accent : rgb(0xf0c869);
-        for (int i = 0; i < n; i++) {
-            float speed = 18 + hash(i, 41) * 40, y = fmodf(hash(i, 42) * sz.y + t * speed, sz.y + 20) - 10;
-            float x = hash(i, 43) * sz.x + sinf(t * 0.5f + i) * 14;
-            float glint = powf(0.5f + 0.5f * sinf(t * (1 + hash(i, 44) * 3) + i * 1.3f), 8); // short sparkle now and then
-            float r = 0.4f + hash(i, 45) * 1.1f;
-            dot(ImVec2(x, y), r, U(gold, 0.25f + 0.6f * glint));
-            if (glint > 0.6f && r > 1) { // cross-shaped glint on the bigger flecks
-                dl->AddLine(ImVec2(x - r * 5 * glint, y), ImVec2(x + r * 5 * glint, y), U(gold, glint * 0.5f));
-                dl->AddLine(ImVec2(x, y - r * 5 * glint), ImVec2(x, y + r * 5 * glint), U(gold, glint * 0.5f));
-            }
-        }
+        dl->AddCircleFilled(h, 2.2f, U(ImVec4(1, 1, 1, 1), a));
     }
 }
 
@@ -1013,7 +1140,6 @@ static void formSection() {
             ImVec2 p = ImGui::GetCursorScreenPos();
             ImGui::InvisibleButton(("s" + std::to_string(i)).c_str(), ImVec2(bw, 30));
             float h = 30 * pop;
-            if (motionIdx == M_HYPE && !reduceMotion()) h *= 0.72f + 0.28f * (0.5f + 0.5f * sinf((float)now() * 4 + i * 0.7f));
             ImGui::GetWindowDrawList()->AddRectFilled(ImVec2(p.x, p.y + 30 - h), ImVec2(p.x + bw, p.y + 30), U(r.remake ? REMAKE : r.win ? WIN : LOSS), 3);
             tip(std::string(r.remake ? "Remake" : r.win ? "Victory" : "Defeat") + "  ·  " + champName(r.champ),
                 std::to_string(r.k) + "/" + std::to_string(r.de) + "/" + std::to_string(r.a) + "  ·  " + r.queue + "  ·  " + r.when);
@@ -3290,15 +3416,6 @@ static void settingsWindow() {
         };
         auto endTab = [] { ImGui::EndChild(); ImGui::EndTabItem(); };
         ImGui::BeginTabBar("settabs");
-        if (beginTab("Look")) {
-        heading("Look");
-        const char* names[IM_ARRAYSIZE(THEMES)];
-        for (int i = 0; i < IM_ARRAYSIZE(THEMES); i++) names[i] = THEMES[i].name;
-        if (ImGui::Combo("Background", &themeIdx, names, IM_ARRAYSIZE(names))) savePrefs();
-        if (ImGui::Combo("Motion", &motionIdx, MOTIONS, IM_ARRAYSIZE(MOTIONS))) savePrefs();
-        muted("Effects switch off when Windows' animation effects are off.");
-        endTab();
-        }
         if (settings.is_object()) {
             bool changed = false;
             auto check = [&](const char* label, const char* key) {
@@ -3423,19 +3540,26 @@ static void settingsWindow() {
 // ---------- frame ----------
 
 static void applyLook() {
-    static int applied = -1;
-    if (applied == themeIdx) return;
-    applied = themeIdx;
-    bool light = T().light;
-    TEXT = light ? rgb(0x1c2433) : rgb(0xf0e6d2);
-    MUTED = light ? rgb(0x5d6676) : rgb(0xa09b8c);
-    PANEL = light ? rgb(0xffffff) : rgb(0x0a0f1a);
+    static bool applied = false;
+    if (applied) return;
+    applied = true;
+    TEXT = rgb(0xf0e6d2);
+    MUTED = rgb(0xa09b8c);
+    PANEL = rgb(0x0a0f1a);
     ImVec4* c = ImGui::GetStyle().Colors;
-    ImVec4 ink = light ? ImVec4(0, 0, 0, 1) : ImVec4(1, 1, 1, 1);
+    ImVec4 ink(1, 1, 1, 1), gold = T().accent;
+    auto g = [&](float x) { return ImVec4(gold.x, gold.y, gold.z, x); };
+    c[ImGuiCol_CheckMark] = c[ImGuiCol_SliderGrab] = gold; // widgets in the gold trim, not ImGui's default blue
+    c[ImGuiCol_TitleBg] = c[ImGuiCol_TitleBgActive] = T().top;
+    c[ImGuiCol_Border] = g(0.35f);
+    c[ImGuiCol_Tab] = g(0.08f), c[ImGuiCol_TabHovered] = g(0.3f), c[ImGuiCol_TabSelected] = g(0.22f), c[ImGuiCol_TabSelectedOverline] = gold;
+    c[ImGuiCol_TabDimmed] = g(0.05f), c[ImGuiCol_TabDimmedSelected] = g(0.15f);
+    c[ImGuiCol_NavCursor] = gold;
+    c[ImGuiCol_CheckboxSelectedBg] = g(0.25f);
     auto a = [&](float x) { return ImVec4(ink.x, ink.y, ink.z, x); };
     c[ImGuiCol_Text] = TEXT;
     c[ImGuiCol_TextDisabled] = MUTED;
-    c[ImGuiCol_FrameBg] = light ? a(0.06f) : ImVec4(0, 0, 0, 0.45f);
+    c[ImGuiCol_FrameBg] = ImVec4(0, 0, 0, 0.45f);
     c[ImGuiCol_FrameBgHovered] = a(0.1f);
     c[ImGuiCol_FrameBgActive] = a(0.14f);
     c[ImGuiCol_Button] = a(0.07f);
@@ -3449,10 +3573,10 @@ static void applyLook() {
     c[ImGuiCol_TableBorderLight] = a(0.06f);
     c[ImGuiCol_TableBorderStrong] = a(0.1f);
     c[ImGuiCol_Separator] = a(0.08f);
-    c[ImGuiCol_PopupBg] = light ? rgb(0xfbfaf7, 0.99f) : rgb(0x0b1220, 0.98f);
+    c[ImGuiCol_PopupBg] = rgb(0x0b1220, 0.98f);
     c[ImGuiCol_ScrollbarGrab] = a(0.18f);
     c[ImGuiCol_ScrollbarGrabHovered] = a(0.28f);
-    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, light ? 0.35f : 0.6f);
+    c[ImGuiCol_ModalWindowDimBg] = ImVec4(0, 0, 0, 0.6f);
 }
 
 void dashboardTick() { poll(); }
@@ -3529,10 +3653,6 @@ static void celebrationOverlay() {
 void dashboardFrame() {
     readReduceMotion();
     applyLook();
-    ImVec4* sc = ImGui::GetStyle().Colors; // widgets follow the chosen background's accent
-    sc[ImGuiCol_CheckMark] = sc[ImGuiCol_SliderGrab] = T().accent;
-    sc[ImGuiCol_TitleBg] = sc[ImGuiCol_TitleBgActive] = T().top;
-    sc[ImGuiCol_Border] = ImVec4(T().accent.x, T().accent.y, T().accent.z, 0.35f);
     panelCount = 0;
     drawBackground();
     ImGuiViewport* vp = ImGui::GetMainViewport();
@@ -3564,8 +3684,6 @@ void dashboardFrame() {
         if (!strcmp(v, "csv") && !season.empty() && staticLoaded && !csvDone) csvDone = true, fprintf(stderr, "csv: %s\n", exportCsv().c_str());
         if (!strncmp(v, "aug:", 4) && !D.is_null() && !openAug) openAug = atoi(v + 4);
         if (!strcmp(v, "season")) ImGui::SetScrollY(1000);
-        if (!strncmp(v, "theme:", 6)) themeIdx = std::clamp(atoi(v + 6), 0, (int)IM_ARRAYSIZE(THEMES) - 1);
-        if (!strncmp(v, "motion:", 7)) motionIdx = std::clamp(atoi(v + 7), 0, (int)IM_ARRAYSIZE(MOTIONS) - 1);
         if (!strcmp(v, "goals")) goalsEdit = true;
         static bool party = false; // testing: show a celebration
         if (!party && !D.is_null() && (!strcmp(v, "celebrate") || !strcmp(v, "penta")) && now() - renderAt > atof(getenv("LOLSTATS_SHOT_SECONDS") ? getenv("LOLSTATS_SHOT_SECONDS") : "13") - 1.6) party = true, !strcmp(v, "penta") ? celebrate("PENTAKILL", true) : celebrate("Rank up!  Gold II", false);

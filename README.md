@@ -124,24 +124,19 @@ The **Live game** section appears by itself at the top during champ select and g
 For other players the client only reports ranked wins, not losses, so their ranked win
 rate can't be shown; their last 10 games are exact.
 
-The **Settings** button opens settings: background and motion effects, the overlay
+The **Settings** button opens settings: the overlay
 (turn on automatically when a game starts, position, size, Mayhem augments), whether
 closing the window keeps LoL Stats in the tray, and notifications (match found alert,
 report card after each game, with a button to test the notification). Settings are saved in
 `%APPDATA%\LoLStats\settings.json` and kept when you update or uninstall.
 
-**Background** switches between Night, Ember, Spirit, Void, Frost, Crimson, Poro (hopping
-poros) and the light Daylight theme; your choice is remembered (`%APPDATA%\LoLStats\ui.json`).
-
-**Motion** adds looping effects on top of the normal animations: **Motes** (drifting
-sparks), **Pulse** (panel borders glowing like a slow heartbeat), **Storm** (a lightning
-strike every 7 seconds), **Arcane** (twinkling stars and soft light sweeping across panels) and
-**Hype** (a spark racing around each panel, the win/loss strip bouncing like an equalizer),
-**Nebula** (drifting gas clouds over a dense star field), **Starfield** (stars flying past in
-three layers) and **Gold dust** (fine gold flecks falling and catching the light). The star
-counts follow your screen size, so a 4K screen gets the full detail.
-**Calm** turns them off. Storm flashes once per strike, well under the 3-per-second safety
-limit, and all effects switch off when Windows' "Animation effects" setting is off.
+**The look: a deep galaxy.** The background is a spiral galaxy rendered pixel by pixel at your
+screen's full resolution: a glowing core, two arms of star clouds with dark dust lanes, pink
+star-forming regions and blue young clusters, thousands of stars with real colours, soft nebula and
+a few far-off galaxies. It's drawn once (a few seconds, in the background) and saved in
+`%APPDATA%\LoLStats`, so later starts are instant. While the window is open the picture drifts very
+slowly, the brighter stars twinkle and a shooting star crosses now and then; when Windows'
+"Animation effects" setting is off it stands still.
 
 The **Overlay** button turns on a slim in-game HUD strip just under League's top-right score
 panel, with the numbers League's own HUD doesn't show: **CS/min, kill participation, KDA

@@ -4,6 +4,7 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 #include "imgui.h"
 #include "json.hpp"
 
@@ -34,6 +35,8 @@ void imagesInit(struct ID3D11Device* dev);
 void imagesUpload();                                    // call once per frame on the UI thread
 ImTextureID image(const std::string& lolAssetPath);     // 0 until loaded; path like /lol-game-data/assets/...
 void imageBox(const std::string& path, float size, float rounding = 6, ImU32 tint = IM_COL32_WHITE);
+// A texture drawn by code: make() runs once in the background and fills RGBA pixels; 0 until it's uploaded.
+ImTextureID imageMade(const std::string& key, std::function<bool(std::vector<unsigned char>& rgba, int& w, int& h)> make);
 
 // ---------- JSON helpers that never throw on missing or null fields ----------
 double num(const json& j, const char* key, double def = 0);

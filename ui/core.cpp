@@ -139,6 +139,25 @@ ImTextureID image(const std::string& path) {
     return 0;
 }
 
+ImTextureID imageMade(const std::string& key, std::function<bool(std::vector<unsigned char>&, int&, int&)> make) {
+    std::shared_ptr<Tex> t;
+    {
+        std::lock_guard<std::mutex> l(texMu);
+        auto& slot = textures["made:" + key];
+        if (slot) return slot->state == Tex::Ready ? (ImTextureID)slot->srv : 0;
+        t = slot = std::make_shared<Tex>();
+    }
+    runInBackground([t, make] {
+        std::vector<unsigned char> px;
+        int w = 0, h = 0;
+        bool ok = make(px, w, h);
+        std::lock_guard<std::mutex> l(texMu);
+        if (ok) t->rgba = std::move(px), t->w = w, t->h = h, t->state = Tex::Decoded;
+        else t->state = Tex::Failed;
+    });
+    return 0;
+}
+
 void imagesUpload() {
     std::lock_guard<std::mutex> l(texMu);
     int budget = 8; // spread big batches (first load) over a few frames
