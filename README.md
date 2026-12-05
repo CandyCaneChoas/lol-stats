@@ -87,6 +87,13 @@ engine does the talking to the League client:
 - **Overlay**: a stat glows gold when it beats your usual in that mode, and **Size: Auto** grows
   the overlay with your screen like League's HUD
 - **Settings** in tabs (Look, Overlay, Alerts, Discord, Your data)
+- **Rank emblems**: the real ranked crests from the League client, with a glow in the tier colour
+- **Match history rows** show your items and augments
+- **Last session**: with no games yet today, the session panel shows the last day you played
+- **Ranked LP panel** shows your emblem, LP to the next division and recent ranked games before
+  the graph starts
+- **Celebrations**: confetti for a Solo/Duo rank-up or a new kills record, a gold flash for a
+  pentakill; shimmering placeholders while the client loads
 
 The dashboard is animated (count-ups, staggered reveals, draw-in charts) and respects the
 Windows "Animation effects" setting. It refreshes itself every minute without re-animating.
@@ -129,7 +136,10 @@ poros) and the light Daylight theme; your choice is remembered (`%APPDATA%\LoLSt
 **Motion** adds looping effects on top of the normal animations: **Motes** (drifting
 sparks), **Pulse** (panel borders glowing like a slow heartbeat), **Storm** (a lightning
 strike every 7 seconds), **Arcane** (twinkling stars and soft light sweeping across panels) and
-**Hype** (a spark racing around each panel, the win/loss strip bouncing like an equalizer).
+**Hype** (a spark racing around each panel, the win/loss strip bouncing like an equalizer),
+**Nebula** (drifting gas clouds over a dense star field), **Starfield** (stars flying past in
+three layers) and **Gold dust** (fine gold flecks falling and catching the light). The star
+counts follow your screen size, so a 4K screen gets the full detail.
 **Calm** turns them off. Storm flashes once per strike, well under the 3-per-second safety
 limit, and all effects switch off when Windows' "Animation effects" setting is off.
 
