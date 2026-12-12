@@ -29,7 +29,7 @@ static std::wstring widen(const std::string& s) {
     return w;
 }
 
-json Resp::data() const { return json::parse(body, nullptr, false); } // discarded value (not an exception) on bad JSON
+json Resp::data() const { return js.is_null() ? json::parse(body, nullptr, false) : js; } // discarded value (not an exception) on bad JSON
 
 Resp http(const char* method, const std::string& path, const std::string& body) {
     static HINTERNET session = WinHttpOpen(L"LoLStats-UI", WINHTTP_ACCESS_TYPE_NO_PROXY, nullptr, nullptr, 0);
@@ -91,6 +91,7 @@ std::shared_ptr<Pending> fetch(const std::string& path, const char* method) {
     auto p = std::make_shared<Pending>();
     runInBackground([p, path, method] {
         p->resp = http(method, path);
+        p->resp.js = json::parse(p->resp.body, nullptr, false); // here, not on the UI thread: /api/data is over a megabyte
         p->done.store(true, std::memory_order_release);
     });
     return p;

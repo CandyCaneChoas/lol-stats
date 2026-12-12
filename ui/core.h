@@ -16,6 +16,7 @@ extern int g_port; // the engine's local HTTP port (127.0.0.1 only)
 struct Resp {
     int status = 0; // 0 = engine unreachable
     std::string body;
+    json js;           // the body already parsed, when fetch() did it on its worker thread
     json data() const; // parsed body, or null
 };
 Resp http(const char* method, const std::string& path, const std::string& body = "");

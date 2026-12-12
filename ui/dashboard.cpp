@@ -19,12 +19,14 @@
 #include "stb_image_write.h"
 #include <fstream>
 #include <ctime>
+#include <deque>
 #include <map>
 #include <set>
 #include <unordered_map>
 #include <vector>
 #include "core.h"
 #include "imgui.h"
+#include "imgui_internal.h" // ShadeVerts...: smooth gradients on the trophy medals
 #include "imgui_impl_win32.h"
 
 // ---------- look ----------
@@ -73,7 +75,9 @@ static void loadPrefs() {
     json j = json::parse(f, nullptr, false);
     if (j.is_object()) prefs = j;
 }
+static const bool testCopy = getenv("LOLSTATS_SHOT") != nullptr; // a test copy never touches your saved settings or data
 static void savePrefs() {
+    if (testCopy) return;
     prefs.erase("theme"), prefs.erase("motion"); // from before there was one look
     std::ofstream(std::filesystem::path(prefsPath())) << prefs.dump();
 }
@@ -105,7 +109,7 @@ struct Row {
 };
 
 static json D;                                   // the last good /api/data answer
-static std::string lastBody;
+static std::string lastTag;                      // which exact answer D is, so the engine can say "same" instead of sending it again
 static std::vector<Row> rows, real;              // newest first; real = without remakes
 static std::unordered_map<int, json> champs;     // champion summary by id
 static std::unordered_map<int, json> queues;
@@ -217,6 +221,9 @@ static Row makeRow(const json& g) {
 static std::vector<Row> season; // every game LoL Stats has saved for your account (no remakes), newest first
 static json lpHistory;          // ranked snapshots: {t, queue, tier, div, lp, wins, losses}
 
+static void buildTrophies();
+static void checkTrophies();
+static std::string dateText(double ms, const char* fmt);
 static void buildRows() {
     champs.clear(), queues.clear(), rows.clear(), real.clear(), season.clear();
     for (const json& c : arr(D, "champions")) champs[(int)num(c, "id")] = c;
@@ -230,6 +237,7 @@ static void buildRows() {
         if (!r.remake) season.push_back(std::move(r));
     }
     lpHistory = arr(h, "lp");
+    buildTrophies();
 }
 
 static void loadStatic(const json& d) {
@@ -243,10 +251,12 @@ static void loadStatic(const json& d) {
     staticLoaded = true;
 }
 
+static bool wantFresh = false; // re-read matches and rank now: Refresh was pressed or a game just ended
 static std::string dataPath() {
-    std::string p = "/api/data";
+    std::string p = "/api/data?have=" + (player == shown ? lastTag : "");
+    if (wantFresh) p += "&fresh=1", wantFresh = false;
     if (!player.empty()) {
-        p += "?player=";
+        p += "&player=";
         for (unsigned char c : player) { // percent-encode the Riot ID
             if (isalnum(c) || c == '-' || c == '_' || c == '.') p += (char)c;
             else { char b[4]; snprintf(b, sizeof b, "%%%02X", c); p += b; }
@@ -265,7 +275,8 @@ static bool fromCache = false;
 static double celebrateAt = -100;
 static std::string celebrateText;
 static bool celebrateGold = false;
-static void celebrate(std::string text, bool gold) { celebrateText = std::move(text), celebrateGold = gold, celebrateAt = now(); }
+static std::deque<std::pair<std::string, bool>> celebrateNext; // they play one after another
+static void celebrate(std::string text, bool gold) { celebrateNext.push_back({std::move(text), gold}); }
 static int rankValue(const json& p);
 static int soloRank(const json& d) { // -1 = unranked; division steps only (LP left out so LP gains don't celebrate)
     for (const json& q : arr(obj(d, "ranked"), "queues"))
@@ -288,22 +299,24 @@ static void poll() {
     if (!dataReq && t >= nextLoad) loadData();
     if (dataReq && dataReq->ready()) {
         const Resp& r = dataReq->resp;
-        json j = r.data();
+        json j = std::move(dataReq->resp.js);
         if (dataFor != player) { // you looked someone else up while this was loading: drop it and ask for them
             dataReq.reset();
             loadData();
             return;
         }
         if (r.status == 200 && j.is_object()) {
-            if (r.body != lastBody) {
+            if (truthy(j, "same")) { // nothing new: only the "5m ago" texts move on
+                for (auto* list : {&rows, &real, &season, &myReal}) for (Row& x : *list) x.when = timeAgo(x.created);
+            } else {
                 if (player.empty() && shown.empty() && !D.is_null()) { // same account as before: did the rank go up?
                     int was = soloRank(D), is = soloRank(j);
                     if (is > was && was >= 0) for (const json& q : arr(obj(j, "ranked"), "queues"))
                         if (str(q, "queueType") == "RANKED_SOLO_5x5") celebrate("Rank up!  " + capWord(str(q, "tier")) + " " + str(q, "division"), false);
                 }
-                D = j, lastBody = r.body, fromCache = false;
+                D = std::move(j), lastTag = str(D, "tag"), fromCache = false;
                 buildRows();
-                if (player.empty()) runInBackground([body = r.body] { // write to a temp file, then swap, so a crash never leaves half a file
+                if (player.empty() && !testCopy) runInBackground([body = r.body] { // write to a temp file, then swap, so a crash never leaves half a file
                     std::filesystem::path p = cachePath(), tmp = p;
                     tmp += L".tmp";
                     { std::ofstream f(tmp, std::ios::binary); f << body; if (!f) return; }
@@ -333,9 +346,11 @@ static void poll() {
                         knownGames.insert(x.gameId);
                     }
                     knownInit = true;
+                    checkTrophies(); // after a pentakill or record, so they celebrate in that order
                 }
             }
-            shown = player, errorMsg.clear(), updatedAt = t, nextLoad = t + 60;
+            shown = player, errorMsg.clear(), updatedAt = t;
+            nextLoad = t + (truthy(D, "partial") ? 2 : 60); // the match list is still on its way: collect it in a moment
         } else if (r.status == 400 || r.status == 404) { // bad Riot ID: say so, keep showing the last player
             errorMsg = str(j, "error", "No player found"), player = shown, nextLoad = t + 60;
         } else {
@@ -346,7 +361,7 @@ static void poll() {
     }
     if (reportPending) { // after a game: check every 15 s until it shows up in the match history (up to 10 min)
         if (t > reportUntil) reportPending = false;
-        else nextLoad = std::min(nextLoad, std::max(t, updatedAt + 15));
+        else if (!dataReq && updatedAt + 15 < nextLoad) nextLoad = std::max(t, updatedAt + 15), wantFresh = true;
     }
     static std::shared_ptr<Pending> phaseReq, friendsReq, metReq, boardReq;
     static double nextPhase = 0, nextFriends = 0, nextMet = 0, nextBoard = 0;
@@ -374,7 +389,7 @@ static void poll() {
             auto inGame = [](const std::string& x) { return x == "GameStart" || x == "InProgress" || x == "Reconnect"; };
             if (ph == "ReadyCheck" && settingOn("queueAlert") && !leagueInFront())
                 trayNotify("Match found!", "Your League match is ready. Accept it in the client.");
-            if (inGame(phase) && !inGame(ph)) reportPending = true, reportUntil = t + 600, nextLoad = std::min(nextLoad, t + 5);
+            if (inGame(phase) && !inGame(ph)) reportPending = wantFresh = true, reportUntil = t + 600, nextLoad = std::min(nextLoad, t + 5);
             phase = ph;
         }
         phaseReq.reset(), nextPhase = t + 1;
@@ -777,8 +792,7 @@ static bool render(std::vector<unsigned char>& out, int W, int H) {
 }
 } // namespace gx
 
-static void drawBackground() {
-    ImDrawList* dl = ImGui::GetBackgroundDrawList();
+static void drawBackground(ImDrawList* dl) {
     ImVec2 sz = ImGui::GetIO().DisplaySize;
     bool calm = reduceMotion();
     float t = calm ? 0 : (float)now();
@@ -881,7 +895,7 @@ static void lookup(std::string s) { // "" = back to yourself
     s.erase(0, s.find_first_not_of(' '));
     s.erase(s.find_last_not_of(' ') + 1);
     snprintf(searchBuf, sizeof searchBuf, "%s", s.c_str());
-    player = s, lastBody.clear(), openGames.clear(), nextLoad = 0, renderAt = 0;
+    player = s, lastTag.clear(), openGames.clear(), nextLoad = 0, renderAt = 0;
     if (!dataReq) loadData(); // if one is in flight, poll() sees it was for someone else and asks again
 }
 
@@ -928,7 +942,7 @@ static void header() {
     if (ImGui::InputTextWithHint("##find", "Find a player: Name#TAG", searchBuf, sizeof searchBuf, ImGuiInputTextFlags_EnterReturnsTrue)) lookup(searchBuf);
     tip("Look up another player", "Type their Riot ID and press Enter. Clear the box and press Enter to go back to yourself.");
     ImGui::SameLine();
-    if (ImGui::Button(dataReq ? "Loading" : "Refresh") && !dataReq) loadData();
+    if (ImGui::Button(dataReq ? "Loading" : "Refresh") && !dataReq) wantFresh = true, loadData();
     ImGui::SameLine();
     if (button(overlayOn ? "Overlay: On" : "Overlay: Off", overlayOn)) toggleOverlay();
     tip("In-game overlay", "Shows CS/min, kill participation, KDA and vision on top of the game.");
@@ -2134,10 +2148,14 @@ static void lpChart(float w, float h) {
     }
 }
 
+static void openStory();
 static void seasonSection() {
     int n = (int)season.size(), wins = 0;
     for (const Row& r : season) wins += r.win;
     heading("Season", std::to_string(n) + " games saved since " + dateText(season.back().created, "%b %d") + "  ·  " + std::to_string(pct(wins, n)) + "% win rate");
+    ImGui::SameLine(0, 18);
+    ImGui::SetCursorPosY(ImGui::GetCursorPosY() - 6);
+    if (button("Season wrapped", true)) openStory();
     if (n <= (int)rows.size())
         muted("The client only lists your last %d games, so LoL Stats saves every game it sees: this section grows as you play.", (int)rows.size());
     float gap = ImGui::GetStyle().ItemSpacing.x, lw = pageW * 0.42f;
@@ -2226,6 +2244,310 @@ static void seasonSection() {
     endPanel();
 }
 
+// ---------- trophies: badges unlocked by your saved games ----------
+
+struct Tally { // running totals while walking your games oldest to newest; every number only ever goes up
+    int games = 0, wins = 0, aram = 0, mayhem = 0, streak = 0, bestStreak = 0, losing = 0, bounce = 0, penta = 0, quadra = 0, triple = 0;
+    int kills = 0, assists = 0, flawless = 0, arena = 0, night = 0, dayGames = 0, mostInDay = 0, champMost = 0, quick = 0, long_ = 0;
+    double kda = 0, dmg = 0, gold = 0, taken = 0, heal = 0, csm = 0, hours = 0;
+    std::string day;
+    std::map<int, int> champs;
+    std::set<std::string> roles;
+    void add(const Row& r) {
+        games++, wins += r.win, hours += r.mins / 60;
+        std::string mode = str(r.g, "gameMode");
+        aram += mode == "ARAM" || mode == "KIWI", mayhem += mode == "KIWI";
+        if (r.win && losing >= 5) bounce = 1;
+        streak = r.win ? streak + 1 : 0, losing = r.win ? 0 : losing + 1, bestStreak = std::max(bestStreak, streak);
+        penta += (int)num(r.st, "pentaKills"), quadra += (int)num(r.st, "quadraKills"), triple += (int)num(r.st, "tripleKills");
+        kills = std::max(kills, r.k), assists = std::max(assists, r.a);
+        if (r.mins >= 10) {
+            if (r.win && !r.de) flawless = 1;
+            kda = std::max(kda, r.kda()), csm = std::max(csm, r.cs / r.mins);
+        }
+        if (r.win && r.mins >= 5 && r.mins < 13) quick = 1;
+        if (r.mins >= 45) long_ = 1;
+        dmg = std::max(dmg, r.dmg), gold = std::max(gold, r.gold), taken = std::max(taken, num(r.st, "totalDamageTaken")), heal = std::max(heal, num(r.st, "totalHeal"));
+        arena += num(r.st, "subteamPlacement") == 1;
+        int hour = atoi(dateText(r.created, "%H").c_str());
+        night += hour >= 2 && hour < 5;
+        std::string d = dateText(r.created - 5 * 3600000.0, "%Y-%m-%d"); // a gaming day runs from 5 AM
+        dayGames = d == day ? dayGames + 1 : 1, day = d, mostInDay = std::max(mostInDay, dayGames);
+        champMost = std::max(champMost, ++champs[r.champ]);
+        if (!r.role.empty()) roles.insert(r.role);
+    }
+};
+
+struct TrophyDef { const char *id, *name, *how, *glyph; int tier; double goal; double (*value)(const Tally&); }; // tier: 0 bronze, 1 silver, 2 gold, 3 prismatic
+static const TrophyDef TROPHIES[] = {
+    {"penta", "Ace of Aces", "Get a pentakill", "\U0001F451", 3, 1, [](const Tally& t) { return (double)t.penta; }},
+    {"streak10", "Unstoppable", "Win 10 games in a row", "\U0001F525", 3, 10, [](const Tally& t) { return (double)t.bestStreak; }},
+    {"games1000", "Lifer", "Play 1,000 saved games", "\U0001F30B", 3, 1000, [](const Tally& t) { return (double)t.games; }},
+    {"kills40", "Reaper", "40 kills in one game", "\U0001F480", 3, 40, [](const Tally& t) { return (double)t.kills; }},
+    {"champs75", "Master of Many", "Play 75 different champions", "\U0001F308", 3, 75, [](const Tally& t) { return (double)t.champs.size(); }},
+    {"hours100", "Hundred Hours", "Play for 100 hours", "\u231B", 3, 100, [](const Tally& t) { return t.hours; }},
+    {"arena1", "Last Ones Standing", "Finish first in Arena", "\u2694", 2, 1, [](const Tally& t) { return (double)t.arena; }},
+    {"flawless", "Untouchable", "Win a 10+ minute game without dying", "\U0001F6E1", 2, 1, [](const Tally& t) { return (double)t.flawless; }},
+    {"quadra", "One Short", "Get a quadra kill", "\u26A1", 2, 1, [](const Tally& t) { return (double)t.quadra; }},
+    {"kills20", "Carry", "20 kills in one game", "\U0001F3AF", 2, 20, [](const Tally& t) { return (double)t.kills; }},
+    {"kda15", "Surgeon", "A 15 KDA in a 10+ minute game", "\U0001F48E", 2, 15, [](const Tally& t) { return t.kda; }},
+    {"dmg60", "Wrecking Ball", "60,000 damage to champions in one game", "\U0001F4A5", 2, 60000, [](const Tally& t) { return t.dmg; }},
+    {"games500", "Veteran", "Play 500 saved games", "\U0001F3C5", 2, 500, [](const Tally& t) { return (double)t.games; }},
+    {"mayhem250", "Mayhem Maniac", "Play 250 ARAM: Mayhem games", "\U0001F3AA", 2, 250, [](const Tally& t) { return (double)t.mayhem; }},
+    {"main25", "One Trick", "25 games on one champion", "\U0001F984", 2, 25, [](const Tally& t) { return (double)t.champMost; }},
+    {"bounce", "Bounce Back", "Win right after 5 losses in a row", "\U0001F340", 1, 1, [](const Tally& t) { return (double)t.bounce; }},
+    {"streak5", "On Fire", "Win 5 games in a row", "\U0001F525", 1, 5, [](const Tally& t) { return (double)t.bestStreak; }},
+    {"assist35", "Best Friend", "35 assists in one game", "\u2764", 1, 35, [](const Tally& t) { return (double)t.assists; }},
+    {"tank100", "Brick Wall", "Take 100,000 damage in one game", "\U0001F9F1", 1, 100000, [](const Tally& t) { return t.taken; }},
+    {"heal30", "Fountain", "Heal 30,000 in one game", "\U0001F4A7", 1, 30000, [](const Tally& t) { return t.heal; }},
+    {"gold20", "Big Spender", "Earn 20,000 gold in one game", "\U0001F4B0", 1, 20000, [](const Tally& t) { return t.gold; }},
+    {"cs8", "Harvester", "8 CS per minute in a 10+ minute game", "\U0001F33E", 1, 8, [](const Tally& t) { return t.csm; }},
+    {"aram100", "Bridge Troll", "Play 100 ARAM or Mayhem games", "\u2744", 1, 100, [](const Tally& t) { return (double)t.aram; }},
+    {"roles", "Anywhere, Anytime", "Play every role on Summoner's Rift", "\U0001F9ED", 1, 5, [](const Tally& t) { return (double)t.roles.size(); }},
+    {"champs25", "Explorer", "Play 25 different champions", "\U0001F5FA", 1, 25, [](const Tally& t) { return (double)t.champs.size(); }},
+    {"day10", "Marathon", "Play 10 games in one day", "\U0001F3C3", 1, 10, [](const Tally& t) { return (double)t.mostInDay; }},
+    {"triple", "Hat Trick", "Get a triple kill", "\U0001F3A9", 0, 1, [](const Tally& t) { return (double)t.triple; }},
+    {"night", "Night Owl", "Start a game between 2 and 5 AM", "\U0001F319", 0, 1, [](const Tally& t) { return (double)t.night; }},
+    {"quick", "Speedrun", "Win in under 13 minutes", "\u23F1", 0, 1, [](const Tally& t) { return (double)t.quick; }},
+    {"long", "Never Surrender", "Play a 45 minute game", "\U0001F422", 0, 1, [](const Tally& t) { return (double)t.long_; }},
+};
+static const int TROPHY_N = IM_ARRAYSIZE(TROPHIES);
+struct Trophy { double value = 0, at = 0; bool got() const { return at > 0; } }; // at = when it was unlocked, unix ms
+static Trophy trophies[TROPHY_N];
+static int trophyCount = 0;
+
+static void buildTrophies() {
+    for (Trophy& t : trophies) t = {};
+    trophyCount = 0;
+    Tally tally;
+    for (size_t g = season.size(); g-- > 0;) { // oldest first
+        tally.add(season[g]);
+        for (int i = 0; i < TROPHY_N; i++) {
+            if (trophies[i].got()) continue;
+            trophies[i].value = TROPHIES[i].value(tally);
+            if (trophies[i].value >= TROPHIES[i].goal) trophies[i].at = season[g].created, trophyCount++;
+        }
+    }
+}
+
+// Celebrates trophies that weren't there last time. The first time, everything you already have is just noted.
+static void checkTrophies() {
+    std::string me = str(obj(D, "summoner"), "puuid");
+    if (me.empty() || season.empty()) return;
+    const json& all = obj(prefs, "trophies");
+    const json& had = arr(all, me.c_str());
+    bool first = !all.contains(me);
+    std::vector<int> fresh;
+    for (int i = 0; i < TROPHY_N; i++)
+        if (trophies[i].got() && std::find(had.begin(), had.end(), json(TROPHIES[i].id)) == had.end()) fresh.push_back(i);
+    if (fresh.empty() && !first) return;
+    json now = had.is_array() ? had : json::array();
+    for (int i : fresh) now.push_back(TROPHIES[i].id);
+    if (!prefs["trophies"].is_object()) prefs["trophies"] = json::object();
+    prefs["trophies"][me] = now;
+    savePrefs();
+    if (first) return;
+    if (fresh.size() > 3) celebrate(std::to_string(fresh.size()) + " trophies unlocked!", true);
+    else for (int i : fresh) celebrate(std::string("Trophy unlocked:  ") + TROPHIES[i].name, true);
+}
+
+static const ImVec4 METAL[4][3] = { // light, mid, dark for bronze, silver, gold and prismatic
+    {rgb(0xf0b98a), rgb(0xa9683c), rgb(0x4a2815)}, {rgb(0xf4f8fc), rgb(0x9fb0bf), rgb(0x3f4b58)},
+    {rgb(0xfff0b8), rgb(0xd9a441), rgb(0x6a4310)}, {rgb(0xf3dcff), rgb(0xb07cff), rgb(0x3c1f7a)}};
+
+static void gradCircle(ImDrawList* dl, ImVec2 c, float r, ImVec4 top, ImVec4 bottom) { // smooth vertical shading
+    int v0 = dl->VtxBuffer.Size;
+    dl->AddCircleFilled(c, r, IM_COL32_WHITE, 64);
+    ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, ImVec2(c.x, c.y - r), ImVec2(c.x, c.y + r), U(top), U(bottom));
+}
+
+static void medal(ImDrawList* dl, ImVec2 c, float R, int tier, const char* glyph, bool got, float frac, float alpha = 1) {
+    const ImVec4* m = METAL[tier];
+    ImVec4 grey[3] = {rgb(0x4b5563), rgb(0x2b333f), rgb(0x12171f)};
+    const ImVec4* k = got ? m : grey;
+    auto f = [&](ImVec4 v, float a = 1) { v.w = a * alpha; return v; };
+    float t = reduceMotion() ? 0 : (float)now();
+    if (got) {
+        for (int i = 6; i >= 1; i--) dl->AddCircleFilled(c, R * (1 + i * 0.09f), U(f(m[1], 0.045f)), 48);
+        for (int i = 0; i < 12; i++) { // slow rays behind the medal
+            float a = i * 0.5236f + t * 0.12f, w = 0.10f, L = R * (i % 2 ? 1.42f : 1.28f);
+            dl->AddTriangleFilled(ImVec2(c.x + cosf(a - w) * R * 0.9f, c.y + sinf(a - w) * R * 0.9f), ImVec2(c.x + cosf(a + w) * R * 0.9f, c.y + sinf(a + w) * R * 0.9f),
+                                  ImVec2(c.x + cosf(a) * L, c.y + sinf(a) * L), U(f(m[1], 0.20f)));
+        }
+    }
+    dl->AddCircleFilled(ImVec2(c.x, c.y + R * 0.07f), R * 1.02f, U(ImVec4(0, 0, 0, 0.45f * alpha)), 64);
+    for (int i = 0; i < 24; i++) { // a notched rim, like a coin's edge
+        float a = i * 0.2618f;
+        dl->AddCircleFilled(ImVec2(c.x + cosf(a) * R * 0.95f, c.y + sinf(a) * R * 0.95f), R * 0.085f, U(f(sinf(a) < 0 ? k[0] : k[1])), 10);
+    }
+    gradCircle(dl, c, R * 0.95f, f(k[0]), f(k[2]));
+    gradCircle(dl, c, R * 0.86f, f(k[2]), f(k[1]));
+    gradCircle(dl, c, R * 0.76f, f(ImVec4(k[2].x * 0.55f, k[2].y * 0.55f, k[2].z * 0.55f, 1)), f(ImVec4(k[2].x * 0.95f, k[2].y * 0.95f, k[2].z * 0.95f, 1)));
+    if (got) gradCircle(dl, ImVec2(c.x, c.y + R * 0.16f), R * 0.56f, f(m[1], 0.0f), f(m[1], 0.30f));
+    float fs = R * 0.92f;
+    ImVec2 ts = fBig->CalcTextSizeA(fs, FLT_MAX, 0, glyph), p(c.x - ts.x / 2, c.y - ts.y / 2);
+    dl->AddText(fBig, fs, ImVec2(p.x, p.y + R * 0.05f), U(ImVec4(0, 0, 0, 0.6f * alpha)), glyph);
+    int v0 = dl->VtxBuffer.Size;
+    dl->AddText(fBig, fs, p, U(f(ImVec4(1, 1, 1, 1), got ? 1 : 0.55f)), glyph);
+    ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, ImVec2(p.x, p.y + ts.y * 0.15f), ImVec2(p.x, p.y + ts.y * 0.85f), U(got ? m[0] : grey[0]), U(got ? m[1] : grey[0]));
+    dl->PathArcTo(c, R * 0.81f, 3.6f, 5.4f, 32); // light catching the upper left
+    dl->PathStroke(U(f(ImVec4(1, 1, 1, 1), got ? 0.55f : 0.12f)), 0, R * 0.035f);
+    if (got && !reduceMotion()) { // one small glint wandering around the rim
+        float ph = fmodf(t * 0.25f + c.x * 0.013f + c.y * 0.007f, 1.f), a = -2.4f + ph * 1.6f, s = sinf(ph * 3.1416f) * R * 0.26f;
+        ImVec2 g(c.x + cosf(a) * R * 0.88f, c.y + sinf(a) * R * 0.88f);
+        for (int ax = 0; ax < 2; ax++) {
+            ImVec2 d = ax ? ImVec2(0, s) : ImVec2(s, 0), n = ax ? ImVec2(s * 0.12f, 0) : ImVec2(0, s * 0.12f);
+            dl->AddQuadFilled(ImVec2(g.x - d.x, g.y - d.y), ImVec2(g.x + n.x, g.y + n.y), ImVec2(g.x + d.x, g.y + d.y), ImVec2(g.x - n.x, g.y - n.y), U(ImVec4(1, 1, 1, 0.9f * alpha)));
+        }
+    }
+    if (!got && frac > 0) { // how far along you are
+        dl->PathArcTo(c, R * 1.06f, -1.5708f, -1.5708f + 6.2832f * std::min(frac, 1.f), 48);
+        dl->PathStroke(U(f(T().accent, 0.95f)), 0, std::max(2.f, R * 0.07f));
+    }
+}
+
+static std::string trophyProgress(int i) {
+    double v = std::min(trophies[i].value, TROPHIES[i].goal), g = TROPHIES[i].goal;
+    if (g == 1) return "Not yet";
+    char b[48];
+    if (g < 20 && v != std::floor(v)) { snprintf(b, sizeof b, "%.1f / %.0f", v, g); return b; }
+    return fmtInt(std::floor(v)) + " / " + fmtInt(g);
+}
+
+static void trophySection() {
+    std::vector<int> order(TROPHY_N);
+    for (int i = 0; i < TROPHY_N; i++) order[i] = i;
+    auto frac = [](int i) { return trophies[i].value / TROPHIES[i].goal; };
+    std::stable_sort(order.begin(), order.end(), [&](int a, int b) { // unlocked first, best metal first; then whatever is closest
+        if (trophies[a].got() != trophies[b].got()) return trophies[a].got();
+        return trophies[a].got() ? TROPHIES[a].tier > TROPHIES[b].tier : frac(a) > frac(b);
+    });
+    std::string sub = std::to_string(trophyCount) + " of " + std::to_string(TROPHY_N) + " unlocked";
+    if (trophyCount < TROPHY_N && frac(order[trophyCount]) > 0) sub += std::string("  ·  next: ") + TROPHIES[order[trophyCount]].name + ", " + trophyProgress(order[trophyCount]);
+    heading("Trophies", sub);
+    if (beginPanel("trophies", pageW)) {
+        float w = ImGui::GetContentRegionAvail().x, u = ImGui::GetFontSize() / 17.f;
+        int cols = std::clamp((int)(w / (132 * u)), 3, 10);
+        float cw = w / cols, ch = 142 * u, R = 36 * u;
+        ImVec2 o = ImGui::GetCursorScreenPos();
+        ImDrawList* dl = ImGui::GetWindowDrawList();
+        int lines = (TROPHY_N + cols - 1) / cols;
+        for (int s = 0; s < lines; s++) { // glass shelves under each row
+            float y = o.y + s * ch + 90 * u;
+            ImU32 a = U(T().glow, 0.0f), b = U(T().glow, 0.20f), e = U(T().accent, 0), f = U(T().accent, 0.6f);
+            dl->AddRectFilledMultiColor(ImVec2(o.x, y), ImVec2(o.x + w / 2, y + 7 * u), a, b, b, a);
+            dl->AddRectFilledMultiColor(ImVec2(o.x + w / 2, y), ImVec2(o.x + w, y + 7 * u), b, a, a, b);
+            dl->AddRectFilledMultiColor(ImVec2(o.x, y), ImVec2(o.x + w / 2, y + 1.5f), e, f, f, e);
+            dl->AddRectFilledMultiColor(ImVec2(o.x + w / 2, y), ImVec2(o.x + w, y + 1.5f), f, e, e, f);
+        }
+        for (int s = 0; s < TROPHY_N; s++) {
+            int i = order[s];
+            const TrophyDef& d = TROPHIES[i];
+            const Trophy& t = trophies[i];
+            ImVec2 p(o.x + (s % cols) * cw, o.y + (s / cols) * ch);
+            ImGui::SetCursorScreenPos(p);
+            ImGui::PushID(i);
+            ImGui::InvisibleButton("t", ImVec2(cw, ch - 4));
+            bool hov = ImGui::IsItemHovered();
+            medal(dl, ImVec2(p.x + cw / 2, p.y + 46 * u), R * (hov ? 1.08f : 1.f), d.tier, d.glyph, t.got(), (float)frac(i), intro(0.02f * s, 0.6f));
+            auto centre = [&](ImFont* f, float y, ImVec4 c, const std::string& x) { // shrinks to fit, so a long name never runs into its neighbour
+                float fs = f->LegacySize, tw = f->CalcTextSizeA(fs, FLT_MAX, 0, x.c_str()).x;
+                if (tw > cw - 8) fs *= (cw - 8) / tw, tw = cw - 8;
+                dl->AddText(f, fs, ImVec2(p.x + (cw - tw) / 2, p.y + y), U(c), x.c_str());
+            };
+            centre(fBold, 99 * u, t.got() ? TEXT : MUTED, d.name);
+            centre(fBody, 118 * u, t.got() ? METAL[d.tier][1] : MUTED, t.got() ? dateText(t.at, "%b %d, %Y") : trophyProgress(i));
+            tip(d.name, std::string(d.how) + (t.got() ? "\nUnlocked " + dateText(t.at, "%B %d, %Y") : d.goal > 1 ? "\n" + trophyProgress(i) : ""));
+            ImGui::PopID();
+        }
+        ImGui::SetCursorScreenPos(ImVec2(o.x, o.y + lines * ch));
+        ImGui::Dummy(ImVec2(w, 0));
+    }
+    endPanel();
+}
+
+// ---------- when you win: win rate by time of day, weekday, and place in a session ----------
+
+struct Tilt { const char* label; const char* say; int n = 0, w = 0; };
+struct WinTimes { std::vector<Tilt> hours, days, nth, after; int n = 0, w = 0; };
+static WinTimes winTimes() {
+    WinTimes o;
+    o.hours = {{"Morning", "in the morning"}, {"Afternoon", "in the afternoon"}, {"Evening", "in the evening"}, {"Night", "at night"}};
+    o.days = {{"Sun", "on Sundays"}, {"Mon", "on Mondays"}, {"Tue", "on Tuesdays"}, {"Wed", "on Wednesdays"}, {"Thu", "on Thursdays"}, {"Fri", "on Fridays"}, {"Sat", "on Saturdays"}};
+    o.nth = {{"1st game", "in your first game of a session"}, {"2nd", "in your second game"}, {"3rd", "in your third game"}, {"4th", "in your fourth game"}, {"5th or later", "from your fifth game on"}};
+    o.after = {{"After a win", "right after a win"}, {"After a loss", "right after a loss"}, {"After 2+ losses", "after two or more losses in a row"}};
+    auto put = [](Tilt& t, bool win) { t.n++, t.w += win; };
+    double ended = 0;
+    int nth = 0, losses = 0;
+    bool lastWin = false;
+    for (size_t i = season.size(); i-- > 0;) { // oldest first
+        const Row& r = season[i];
+        if (r.created - ended > 2 * 3600000.0) nth = 0, losses = 0; // two hours without a game starts a new session
+        int h = atoi(dateText(r.created, "%H").c_str());
+        put(o.hours[h >= 5 && h < 12 ? 0 : h >= 12 && h < 17 ? 1 : h >= 17 && h < 22 ? 2 : 3], r.win);
+        put(o.days[atoi(dateText(r.created - 5 * 3600000.0, "%w").c_str())], r.win); // 1 AM still belongs to the evening before
+        put(o.nth[std::min(nth, 4)], r.win);
+        if (nth) put(o.after[lastWin ? 0 : losses >= 2 ? 2 : 1], r.win);
+        nth++, lastWin = r.win, losses = r.win ? 0 : losses + 1, ended = r.created + r.mins * 60000;
+        o.n++, o.w += r.win;
+    }
+    std::rotate(o.days.begin(), o.days.begin() + 1, o.days.end()); // Monday first
+    return o;
+}
+
+static void whenYouWin() {
+    WinTimes t = winTimes();
+    double avg = t.w / (double)t.n;
+    if (beginPanel("whenwin", pageW)) {
+        heading("When you win", std::to_string(t.n) + " saved games  ·  the line marks your usual " + std::to_string(pct(t.w, t.n)) + "%  ·  faded: under 10 games");
+        // Only call something out when luck is an unlikely explanation: with ~20 bars, some always look special.
+        const Tilt* best = nullptr;
+        double bz = 2.5;
+        for (auto* g : {&t.hours, &t.days, &t.nth, &t.after})
+            for (const Tilt& x : *g) {
+                double z = x.n >= 15 && avg > 0 && avg < 1 ? (x.w / (double)x.n - avg) / std::sqrt(avg * (1 - avg) / x.n) : 0;
+                if (fabs(z) > bz) bz = fabs(z), best = &x;
+            }
+        if (best) {
+            int d = pct(best->w, best->n) - pct(t.w, t.n);
+            textCol(d > 0 ? WIN : LOSS, "You win " + std::to_string(pct(best->w, best->n)) + "% " + best->say + ", " + std::to_string(abs(d)) + " points " + (d > 0 ? "above" : "below") + " your usual (" + std::to_string(best->n) + " games).");
+        } else {
+            muted("Nothing stands out yet: these differences are small enough to be luck.");
+        }
+        ImGui::Spacing();
+        auto group = [&](const char* title, const std::vector<Tilt>& g) {
+            ImGui::TableNextColumn();
+            ImGui::PushFont(fBold); ImGui::TextUnformatted(title); ImGui::PopFont();
+            for (const Tilt& x : g) {
+                float w = ImGui::GetContentRegionAvail().x, lab = ImGui::CalcTextSize("After 2+ losses").x + 10, val = ImGui::CalcTextSize("100%  000").x + 8;
+                ImVec2 p = ImGui::GetCursorScreenPos();
+                ImDrawList* dl = ImGui::GetWindowDrawList();
+                float H = ImGui::GetTextLineHeight(), a = x.n >= 10 ? 1.f : 0.4f, bx = p.x + lab, bw = std::max(20.f, w - lab - val), y = p.y + H / 2;
+                float f = x.n ? x.w / (float)x.n : 0;
+                dl->AddText(p, U(TEXT, 0.4f + 0.6f * a), x.label);
+                dl->AddRectFilled(ImVec2(bx, y - 4), ImVec2(bx + bw, y + 4), IM_COL32(255, 255, 255, 22), 4);
+                if (x.n && f > 0) dl->AddRectFilled(ImVec2(bx, y - 4), ImVec2(bx + std::max(8.f, bw * f * intro(0.3f)), y + 4), U(f >= avg ? WIN : LOSS, a), 4);
+                dl->AddLine(ImVec2(bx + bw * (float)avg, y - 8), ImVec2(bx + bw * (float)avg, y + 8), U(T().accent, 0.9f), 1.5f);
+                if (x.n) {
+                    std::string s = std::to_string(pct(x.w, x.n)) + "%";
+                    dl->AddText(ImVec2(bx + bw + 8, p.y), U(TEXT, a), s.c_str());
+                    dl->AddText(ImVec2(bx + bw + 8 + ImGui::CalcTextSize("100% ").x, p.y), U(MUTED, a), std::to_string(x.n).c_str());
+                } else dl->AddText(ImVec2(bx + bw + 8, p.y), U(MUTED, 0.6f), "-");
+                ImGui::Dummy(ImVec2(w, H + 2));
+                tip(std::string(x.label) + ": " + std::to_string(x.w) + " wins, " + std::to_string(x.n - x.w) + " losses");
+            }
+        };
+        if (ImGui::BeginTable("ww", pageW > 1000 ? 4 : 2, ImGuiTableFlags_SizingStretchSame)) {
+            group("Time of day", t.hours);
+            group("Weekday", t.days);
+            group("Game of the session", t.nth);
+            group("The game before", t.after);
+            ImGui::EndTable();
+        }
+    }
+    endPanel();
+}
+
 // ---------- friends ----------
 
 static void friendsPanel(float w) {
@@ -2294,6 +2616,122 @@ static void leaderboardPanel(float w) {
 }
 
 // ---------- report card (pops up after each game; also from a game's details) ----------
+
+static void shimmerBox(float w, float h, float round = 8);
+// ---------- gold and kill timeline (report card) ----------
+
+static std::unordered_map<long long, std::shared_ptr<Pending>> timelineReq;
+
+static std::string clock(double ms) { char b[16]; snprintf(b, sizeof b, "%d:%02d", (int)(ms / 60000), (int)(ms / 1000) % 60); return b; }
+static std::string goldText(double v) { char b[24]; if (fabs(v) >= 1000) snprintf(b, sizeof b, "%.1fk", fabs(v) / 1000); else snprintf(b, sizeof b, "%.0f", fabs(v)); return b; }
+
+static void goldTimeline(const Row& r) {
+    auto& q = timelineReq[r.gameId];
+    if (!q) q = fetch("/api/timeline/" + std::to_string(r.gameId));
+    ImGui::Spacing();
+    float w = ImGui::GetContentRegionAvail().x, u = ImGui::GetFontSize() / 17.f, h = 150 * u;
+    if (!q->ready()) { heading("Gold lead"); shimmerBox(w, h); return; }
+    const json& d = q->resp.js;
+    const json &pts = arr(d, "points"), &evs = arr(d, "events");
+    if (q->resp.status != 200 || pts.size() < 2) {
+        // no record for this game, or the client wasn't there to ask: say which, and let the second kind try again next time
+        muted("%s", q->resp.status == 404 || q->resp.status == 502 ? "No gold timeline: the client has no minute-by-minute record of this game." : "The gold timeline needs the League client open.");
+        bool again = q->resp.status != 404 && (q->resp.status != 502 || (double)time(nullptr) * 1000 - r.created < 2 * 3600000.0); // a game that just ended may not be filed yet
+        static double retry = 0;
+        if (again && now() > retry) retry = now() + 10, q.reset();
+        return;
+    }
+    double end = std::max(1.0, num(pts.back(), "t")), hi = 500, bestLead = 0, worst = 0;
+    for (const json& p : pts) hi = std::max(hi, fabs(num(p, "lead"))), bestLead = std::max(bestLead, num(p, "lead")), worst = std::min(worst, num(p, "lead"));
+    double last = num(pts.back(), "lead");
+    std::string sub = "ended " + goldText(last) + (last >= 0 ? " ahead" : " behind");
+    if (r.win && worst <= -2000) sub += "  ·  came back from " + goldText(worst) + " down";
+    else if (!r.win && bestLead >= 2000) sub += "  ·  was " + goldText(bestLead) + " ahead at best";
+    heading("Gold lead", sub);
+
+    ImVec2 o = ImGui::GetCursorScreenPos();
+    ImGui::InvisibleButton("gold", ImVec2(w, h));
+    bool hov = ImGui::IsItemHovered();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    float lane = 22 * u, x0 = o.x + 46 * u, x1 = o.x + w - 8, y0 = o.y + lane, y1 = o.y + h - 20 * u, mid = (y0 + y1) / 2, half = (y1 - y0) / 2 - 2;
+    auto X = [&](double t) { return x0 + (float)(std::clamp(t / end, 0.0, 1.0)) * (x1 - x0); };
+    auto Y = [&](double v) { return mid - (float)(v / hi) * half; };
+    dl->AddRectFilled(o, ImVec2(o.x + w, o.y + h), U(ImVec4(0, 0, 0, 1), 0.28f), 8);
+    for (double m = 5 * 60000; m < end; m += 5 * 60000) {
+        dl->AddLine(ImVec2(X(m), y0), ImVec2(X(m), y1), U(TEXT, 0.07f));
+        std::string s = std::to_string((int)(m / 60000)) + "m";
+        dl->AddText(fBody, 13 * u, ImVec2(X(m) - 8 * u, y1 + 3 * u), U(MUTED, 0.8f), s.c_str());
+    }
+    dl->AddText(fBody, 13 * u, ImVec2(o.x + 6, y0 - 4 * u), U(WIN), ("+" + goldText(hi)).c_str());
+    dl->AddText(fBody, 13 * u, ImVec2(o.x + 6, y1 - 12 * u), U(LOSS), ("-" + goldText(hi)).c_str());
+    // filled curve: blue while you're ahead, red while behind, split exactly where it crosses zero
+    auto seg = [&](double t0, double v0, double t1, double v1) {
+        ImVec4 c = v0 + v1 >= 0 ? WIN : LOSS;
+        ImVec2 a(X(t0), Y(v0)), b(X(t1), Y(v1));
+        ImDrawListFlags was = dl->Flags;
+        dl->Flags &= ~ImDrawListFlags_AntiAliasedFill; // soft edges would leave a dark seam between slices
+        dl->AddQuadFilled(a, b, ImVec2(b.x, mid), ImVec2(a.x, mid), U(c, 0.28f));
+        dl->Flags = was;
+        dl->AddLine(a, b, U(c), 2.5f);
+    };
+    for (size_t i = 0; i + 1 < pts.size(); i++) {
+        double t0 = num(pts[i], "t"), t1 = num(pts[i + 1], "t"), v0 = num(pts[i], "lead"), v1 = num(pts[i + 1], "lead");
+        if (v0 * v1 < 0) { double tc = t0 + (t1 - t0) * v0 / (v0 - v1); seg(t0, v0, tc, 0); seg(tc, 0, t1, v1); }
+        else seg(t0, v0, t1, v1);
+    }
+    dl->AddLine(ImVec2(x0, mid), ImVec2(x1, mid), U(TEXT, 0.35f));
+    // kills as ticks around the zero line, yours taller and gold-ringed; objectives as badges along the top
+    const json* near_ = nullptr;
+    float nd = 9 * u, mx = ImGui::GetIO().MousePos.x, my = ImGui::GetIO().MousePos.y;
+    static const std::map<std::string, std::pair<const char*, const char*>> OBJ = {{"tower", {"T", "Tower"}}, {"inhibitor", {"I", "Inhibitor"}}, {"dragon", {"D", "Dragon"}},
+                                                                                   {"baron", {"B", "Baron"}}, {"herald", {"H", "Rift Herald"}}, {"grubs", {"G", "Voidgrub"}}};
+    for (const json& e : evs) {
+        std::string kind = str(e, "kind"), me = str(e, "me");
+        bool ours = truthy(e, "ours");
+        ImVec4 c = ours ? WIN : LOSS;
+        float x = X(num(e, "t"));
+        if (kind == "kill") {
+            float dir = ours ? -1.f : 1.f;
+            if (me.empty()) dl->AddLine(ImVec2(x, mid + dir * 2), ImVec2(x, mid + dir * 7 * u), U(c, 0.55f), 1.5f);
+            else {
+                ImVec2 p(x, mid + dir * (me == "assist" ? 10 : 15) * u);
+                dl->AddLine(ImVec2(x, mid), p, U(c, 0.8f), 1.5f);
+                dl->AddCircleFilled(p, (me == "assist" ? 3.f : 5.f) * u, U(c));
+                if (me != "assist") dl->AddCircle(p, 5.5f * u, U(me == "kill" ? T().accent : TEXT), 0, 1.5f);
+            }
+        } else if (auto it = OBJ.find(kind); it != OBJ.end()) {
+            ImVec2 p(x, o.y + 11 * u);
+            dl->AddLine(ImVec2(x, y0 - 2), ImVec2(x, y1), U(c, 0.16f));
+            dl->AddCircleFilled(p, 8 * u, U(c, 0.95f));
+            ImVec2 ts = fBold->CalcTextSizeA(12 * u, FLT_MAX, 0, it->second.first);
+            dl->AddText(fBold, 12 * u, ImVec2(p.x - ts.x / 2, p.y - ts.y / 2), U(rgb(0x06101f)), it->second.first);
+        }
+        bool top = my < y0; // over the badges pick objectives, over the chart pick kills
+        if (hov && (kind != "kill") == top && fabsf(x - mx) < nd) nd = fabsf(x - mx), near_ = &e;
+    }
+    if (hov && mx >= x0) {
+        double t = (mx - x0) / (x1 - x0) * end, v = last;
+        for (size_t i = 0; i + 1 < pts.size(); i++) {
+            double t0 = num(pts[i], "t"), t1 = num(pts[i + 1], "t");
+            if (t >= t0 && t <= t1) { v = num(pts[i], "lead") + (num(pts[i + 1], "lead") - num(pts[i], "lead")) * (t - t0) / std::max(1.0, t1 - t0); break; }
+        }
+        dl->AddLine(ImVec2(mx, y0), ImVec2(mx, y1), U(TEXT, 0.35f));
+        dl->AddCircleFilled(ImVec2(mx, Y(v)), 4, U(TEXT));
+        std::string s = clock(t) + "   " + goldText(v) + (v >= 0 ? " ahead" : " behind");
+        if (near_) {
+            const json& e = *near_;
+            std::string kind = str(e, "kind"), me = str(e, "me");
+            s += "\n" + clock(num(e, "t")) + "   ";
+            if (kind == "kill") {
+                int k = (int)num(e, "killer");
+                std::string a = me == "kill" ? "You" : k ? champName(k) : "Something", b = me == "death" ? "you" : champName((int)num(e, "victim"));
+                s += a + " killed " + b + (me == "assist" ? " (you assisted)" : "");
+            } else s += std::string(truthy(e, "ours") ? "Your team took: " : "Enemy team took: ") + OBJ.at(kind).second;
+        }
+        ImGui::SetTooltip("%s", s.c_str());
+    }
+    muted("Dots: your kills, deaths and assists  ·  T tower  I inhibitor  D dragon  B baron  H herald  G grubs");
+}
 
 static void reportCardWindow() {
     if (!reportGame) return;
@@ -2399,6 +2837,7 @@ static void reportCardWindow() {
         }
         for (const std::string& b : badges) textCol(T().accent, "*  " + b);
         if (r->multi >= 3) textCol(T().accent, std::string("*  ") + (r->multi >= 5 ? "PENTAKILL" : r->multi == 4 ? "Quadra kill" : "Triple kill"));
+        goldTimeline(*r);
         const json& g = obj(prefs, "goals"); // how this game did against your goals
         char gl[96];
         if (double cs = num(g, "cs")) { double v = r->cs / std::max(r->mins, 1.0); snprintf(gl, sizeof gl, "Goal %.1f CS/min: this game %.1f", cs, v); textCol(v >= cs ? WIN : MUTED, gl); }
@@ -2785,6 +3224,11 @@ static void shareCardWindow() {
         if (button("Season card", shareKind == 0)) shareKind = 0, g_capture.done = false;
         ImGui::SameLine();
         if (button("Weekly recap", shareKind == 1)) shareKind = 1, g_capture.done = false;
+        if (shown.empty() && !season.empty()) {
+            ImGui::SameLine();
+            if (ImGui::Button("Season wrapped")) shareOpen = false, openStory();
+            tip("Season wrapped", "Your saved games as a full-screen story, with a picture to share at the end.");
+        }
         ImGui::SameLine(0, 24);
         static std::string csvResult;
         if (ImGui::Button(staticLoaded ? "Export all games (CSV)" : "Loading names...") && staticLoaded) csvResult = exportCsv(); // names first, so augments export by name
@@ -2823,6 +3267,347 @@ static void shareCardWindow() {
         ImGui::EndPopup();
     }
     ImGui::PopStyleColor();
+}
+
+// ---------- season wrapped: a full-screen story of your saved games ----------
+
+struct Story {
+    int n = 0, wins = 0, champs = 0, bestStreak = 0, mostDay = 0;
+    double hours = 0, from = 0, to = 0, streakFrom = 0, streakTo = 0, dayAt = 0, K = 0, De = 0, A = 0;
+    struct C { int id = 0, n = 0, w = 0; };
+    std::vector<C> top, augs; // most played champions; most taken augments
+    std::vector<std::pair<std::string, C>> mates;
+    const Row* best = nullptr; // points into `season`, so the story is remade every frame it's open
+    std::vector<int> medals;   // unlocked trophies, best first
+};
+
+static Story makeStory() {
+    Story s;
+    std::map<int, Story::C> by, aug;
+    std::map<std::string, Story::C> mates;
+    const json& teams = obj(obj(D, "history"), "teams");
+    double bestScore = -1, runFrom = 0;
+    int run = 0, dayN = 0;
+    std::string day;
+    for (size_t i = season.size(); i-- > 0;) { // oldest first
+        const Row& r = season[i];
+        s.n++, s.wins += r.win, s.hours += r.mins / 60, s.K += r.k, s.De += r.de, s.A += r.a;
+        auto add = [&](Story::C& c, int id) { c.id = id, c.n++, c.w += r.win; };
+        add(by[r.champ], r.champ);
+        std::set<int> once;
+        for (int a : augIds(r.st)) if (once.insert(a).second) add(aug[a], a);
+        for (const json& m : arr(teams, std::to_string(r.gameId).c_str())) if (m.is_string()) add(mates[m.get<std::string>()], 0);
+        if (!r.win) run = 0;
+        else {
+            if (!run++) runFrom = r.created;
+            if (run > s.bestStreak) s.bestStreak = run, s.streakFrom = runFrom, s.streakTo = r.created;
+        }
+        std::string d = dateText(r.created - 5 * 3600000.0, "%Y-%m-%d");
+        dayN = d == day ? dayN + 1 : 1, day = d;
+        if (dayN > s.mostDay) s.mostDay = dayN, s.dayAt = r.created - 5 * 3600000.0;
+        // best game: KDA weighed by how much you were part of, and winning counts
+        double score = r.mins < 8 ? 0 : r.kda() * std::sqrt(r.k + r.a * 0.6) * (r.win ? 1.25 : 1);
+        if (score > bestScore) bestScore = score, s.best = &r;
+    }
+    if (s.n) s.from = season.back().created, s.to = season.front().created;
+    auto sorted = [](const std::map<int, Story::C>& m) {
+        std::vector<Story::C> v;
+        for (auto& [_, c] : m) v.push_back(c);
+        std::sort(v.begin(), v.end(), [](const Story::C& a, const Story::C& b) { return a.n != b.n ? a.n > b.n : a.w > b.w; });
+        return v;
+    };
+    s.top = sorted(by), s.augs = sorted(aug), s.champs = (int)by.size();
+    for (auto& m : mates) if (m.second.n >= 2) s.mates.push_back(m);
+    std::sort(s.mates.begin(), s.mates.end(), [](auto& a, auto& b) { return a.second.n != b.second.n ? a.second.n > b.second.n : a.second.w > b.second.w; });
+    for (int tier = 3; tier >= 0; tier--) for (int i = 0; i < TROPHY_N; i++) if (trophies[i].got() && TROPHIES[i].tier == tier) s.medals.push_back(i);
+    return s;
+}
+
+static bool storyOpen = false;
+static int storySlide = 0;
+static double storyAt = 0; // when the current slide appeared
+static void openStory() { storyOpen = true, storySlide = 0, storyAt = now(), g_capture.done = false; }
+
+// Text centred on cx, in any size, with a soft shadow; shrinks to fit maxW.
+static void bigText(ImDrawList* dl, ImFont* f, float size, float cx, float y, ImVec4 c, const std::string& s, float maxW = 0) {
+    float tw = f->CalcTextSizeA(size, FLT_MAX, 0, s.c_str()).x;
+    if (maxW > 0 && tw > maxW) size *= maxW / tw, tw = maxW;
+    for (int i = 3; i >= 1; i--) dl->AddText(f, size, ImVec2(cx - tw / 2, y + i * size / 40), U(ImVec4(0, 0, 0, 0.35f * c.w)), s.c_str());
+    dl->AddText(f, size, ImVec2(cx - tw / 2, y), U(c), s.c_str());
+}
+
+// The picture you can share: everything on one card. No friends' names on it, since it may be posted publicly.
+static void drawWrappedCard(ImDrawList* dl, const Story& s, ImVec2 o, float W, float H) {
+    float k = W / 900; // drawn at 900x480, scaled
+    auto P2 = [&](float x, float y) { return ImVec2(o.x + x * k, o.y + y * k); };
+    auto text = [&](ImFont* f, float size, float x, float y, ImVec4 c, const std::string& t) { dl->AddText(f, size * k, P2(x, y), U(c), t.c_str()); };
+    ImVec2 b(o.x + W, o.y + H);
+    dl->AddRectFilled(o, b, U(T().bottom, 1), 18 * k);
+    if (!s.top.empty()) artFill(dl, champArt(s.top[0].id, "uncenteredSplashPath"), P2(330, 0), b, 0.75f, 18 * k);
+    dl->AddRectFilledMultiColor(P2(330, 0), b, U(T().bottom), U(T().bottom, 0.1f), U(T().bottom, 0.1f), U(T().bottom));
+    dl->AddRectFilledMultiColor(P2(0, 250), b, U(T().bottom, 0), U(T().bottom, 0), U(T().bottom, 0.95f), U(T().bottom, 0.95f));
+    dl->AddRect(o, b, U(T().accent, 0.85f), 18 * k, 0, 2.f);
+    text(fBold, 17, 40, 28, T().accent, "SEASON WRAPPED  ·  SO FAR");
+    std::string name = str(obj(D, "summoner"), "gameName", "Summoner");
+    text(fHuge, std::min(48.f, 48.f * 520 * k / std::max(1.f, fHuge->CalcTextSizeA(48 * k, FLT_MAX, 0, name.c_str()).x)), 40, 48, TEXT, name);
+    text(fBody, 17, 42, 108, MUTED, dateText(s.from, "%b %d") + " - " + dateText(s.to, "%b %d, %Y"));
+    char kda[16];
+    snprintf(kda, sizeof kda, "%.2f", (s.K + s.A) / std::max(s.De, 1.0));
+    std::pair<std::string, const char*> nums[] = {{fmtInt(s.n), "games"}, {fmtInt(std::floor(s.hours)) + "h", "played"}, {std::to_string(pct(s.wins, s.n)) + "%", "win rate"}, {kda, "KDA"}, {std::to_string(s.bestStreak), "wins in a row"}};
+    for (int i = 0; i < 5; i++) {
+        float x = 40 + i * 124.f;
+        dl->AddRectFilled(P2(x, 148), P2(x + 114, 224), U(P(0.7f)), 10 * k);
+        dl->AddRect(P2(x, 148), P2(x + 114, 224), U(T().accent, 0.4f), 10 * k);
+        text(fBig, 31, x + 12, 154, TEXT, nums[i].first);
+        text(fBody, 16, x + 12, 194, MUTED, nums[i].second);
+    }
+    text(fBold, 17, 40, 244, T().accent, "MOST PLAYED");
+    for (size_t i = 0; i < s.top.size() && i < 3; i++) {
+        float x = 40 + i * 200.f;
+        if (ImTextureID t = image(champIcon(s.top[i].id))) dl->AddImageRounded(t, P2(x, 272), P2(x + 56, 328), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 10 * k);
+        dl->AddRect(P2(x, 272), P2(x + 56, 328), U(T().accent, 0.7f), 10 * k, 0, 2.f);
+        text(fBold, 17, x + 66, 278, TEXT, champName(s.top[i].id));
+        text(fBody, 16, x + 66, 301, MUTED, std::to_string(s.top[i].n) + " games  ·  " + std::to_string(pct(s.top[i].w, s.top[i].n)) + "%");
+    }
+    if (s.best) {
+        text(fBold, 17, 40, 350, T().accent, "BEST GAME");
+        if (ImTextureID t = image(champIcon(s.best->champ))) dl->AddImageRounded(t, P2(40, 378), P2(84, 422), ImVec2(0, 0), ImVec2(1, 1), IM_COL32_WHITE, 8 * k);
+        text(fBig, 26, 96, 374, TEXT, std::to_string(s.best->k) + " / " + std::to_string(s.best->de) + " / " + std::to_string(s.best->a));
+        text(fBody, 16, 96, 404, MUTED, champName(s.best->champ) + "  ·  " + dateText(s.best->created, "%b %d"));
+    }
+    text(fBold, 17, 320, 350, T().accent, "TROPHIES  " + std::to_string(s.medals.size()) + " / " + std::to_string(TROPHY_N));
+    for (size_t i = 0; i < s.medals.size() && i < 7; i++) { const TrophyDef& d = TROPHIES[s.medals[i]]; medal(dl, P2(346 + i * 58.f, 402), 21 * k, d.tier, d.glyph, true, 1); }
+    std::string foot = "LoL Stats by CandyCaneChaos";
+    float fw = fBody->CalcTextSizeA(16 * k, FLT_MAX, 0, foot.c_str()).x;
+    dl->AddText(fBody, 16 * k, ImVec2(b.x - fw - 22 * k, b.y - 32 * k), U(TEXT, 0.75f), foot.c_str());
+}
+
+static void storyWindow() {
+    if (!storyOpen) return;
+    if (season.empty()) { storyOpen = false; return; } // you looked someone else up
+    Story s = makeStory();
+    enum { Title, Time, Champs, Best, Streak, Augs, Squad, Medals, Card };
+    std::vector<int> slides = {Title, Time, Champs};
+    if (s.best) slides.push_back(Best);
+    if (s.bestStreak >= 2) slides.push_back(Streak);
+    if (!s.augs.empty()) slides.push_back(Augs);
+    if (!s.mates.empty()) slides.push_back(Squad);
+    if (!s.medals.empty()) slides.push_back(Medals);
+    slides.push_back(Card);
+    if (const char* v = getenv("LOLSTATS_SHOT_VIEW"); v && !strncmp(v, "story:", 6)) storySlide = atoi(v + 6); // testing
+    storySlide = std::clamp(storySlide, 0, (int)slides.size() - 1);
+    int kind = slides[storySlide];
+
+    ImGuiViewport* vp = ImGui::GetMainViewport();
+    ImVec2 o = vp->WorkPos, sz = vp->WorkSize, e(o.x + sz.x, o.y + sz.y);
+    ImGui::OpenPopup("story");
+    ImGui::SetNextWindowPos(o);
+    ImGui::SetNextWindowSize(sz);
+    ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupRounding, 0.f);
+    ImGui::PushStyleVar(ImGuiStyleVar_PopupBorderSize, 0.f);
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, U(T().bottom, 1));
+    bool visible = ImGui::BeginPopupModal("story", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoMove | ImGuiWindowFlags_NoSavedSettings);
+    ImGui::PopStyleColor();
+    ImGui::PopStyleVar(3);
+    if (!visible) return;
+
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    bool calm = reduceMotion();
+    float t = calm ? 10.f : (float)(now() - storyAt), u = std::min(sz.x / 1400, sz.y / 900), cx = o.x + sz.x / 2, cy = o.y + sz.y / 2;
+    auto in = [&](float delay, float dur = 0.6f) { float p = std::clamp((t - delay) / dur, 0.f, 1.f); return 1 - powf(1 - p, 3); };
+    auto fade = [](ImVec4 c, float a) { c.w *= a; return c; };
+    auto line = [&](ImFont* f, float size, float y, ImVec4 c, const std::string& x, float delay) { // rises into place
+        float a = in(delay);
+        bigText(dl, f, size * u, cx, cy + y * u + (1 - a) * 30 * u, fade(c, a), x, sz.x * 0.92f);
+    };
+    auto icon = [&](const std::string& path, ImVec2 c, float r, ImVec4 ring, float a) { // round picture with a ring
+        if (ImTextureID id = image(path)) dl->AddImageRounded(id, ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), ImVec2(0, 0), ImVec2(1, 1), U(ImVec4(1, 1, 1, a)), r);
+        else dl->AddCircleFilled(c, r, U(TEXT, 0.08f * a), 64);
+        dl->AddCircle(c, r, U(fade(ring, a)), 64, 2.5f * u);
+    };
+
+    // backdrop: a champion's splash drifting slowly closer
+    int art = 0;
+    auto topN = [&](size_t i) { return s.top.empty() ? 0 : s.top[std::min(i, s.top.size() - 1)].id; };
+    if (kind == Title || kind == Time) art = topN(0);
+    if (kind == Best) art = s.best->champ;
+    if (kind == Streak) art = topN(1);
+    if (kind == Augs || kind == Squad) art = topN(2);
+    drawBackground(dl);
+    dl->AddRectFilled(o, e, U(T().bottom, 0.6f)); // the galaxy stays visible but never fights the text
+    if (art) {
+        float zoom = calm ? 0 : std::min(t, 30.f) * 0.0025f;
+        artFill(dl, champArt(art, "uncenteredSplashPath"), ImVec2(o.x - sz.x * zoom, o.y - sz.y * zoom), ImVec2(e.x + sz.x * zoom, e.y + sz.y * zoom), (kind == Best ? 0.9f : 0.7f) * in(0, 0.9f));
+        dl->AddRectFilledMultiColor(o, e, U(T().bottom, 0.35f), U(T().bottom, 0.35f), U(T().bottom, 0.95f), U(T().bottom, 0.95f));
+    }
+    for (int i = 0; i < 90; i++) { // gold dust rising
+        float sp = 8 + hash(i, 71) * 26, tt = calm ? 0 : (float)now();
+        float y = e.y - fmodf(hash(i, 72) * sz.y + tt * sp, sz.y), x = o.x + hash(i, 73) * sz.x + sinf(tt * 0.4f + i) * 12;
+        dl->AddCircleFilled(ImVec2(x, y), (0.7f + hash(i, 74) * 1.8f) * u, U(i % 3 ? T().accent : T().glow, 0.10f + 0.35f * hash(i, 75)));
+    }
+
+    std::string name = str(obj(D, "summoner"), "gameName", "Summoner");
+    char b[96];
+    ImVec4 gold = rgb(0xf0c869);
+    switch (kind) {
+    case Title: {
+        icon("/lol-game-data/assets/v1/profile-icons/" + std::to_string((int)num(obj(D, "summoner"), "profileIconId")) + ".jpg", ImVec2(cx, cy - 190 * u), 74 * u * (0.7f + 0.3f * in(0)), gold, in(0));
+        line(fBold, 22, -86, gold, "SEASON WRAPPED  ·  SO FAR", 0.25f);
+        line(fHuge, 92, -56, TEXT, name, 0.4f);
+        line(fBig, 30, 66, MUTED, fmtInt(s.n) + " saved games, " + dateText(s.from, "%B %d") + " to " + dateText(s.to, "%B %d"), 0.6f);
+        line(fBold, 20, 170, TEXT, "Click to start", 1.0f);
+        break;
+    }
+    case Time: {
+        line(fBig, 32, -230, MUTED, "You spent", 0);
+        line(fHuge, 190, -190, gold, fmtInt(std::floor(s.hours * in(0.2f, 1.4f))) + (s.hours < 2 ? " hour" : " hours"), 0.15f);
+        snprintf(b, sizeof b, "in game. That's %.1f full days.", s.hours / 24);
+        line(fBig, 32, 48, TEXT, b, 0.7f);
+        line(fBig, 28, 130, MUTED, std::to_string(s.wins) + " wins, " + std::to_string(s.n - s.wins) + " losses: a " + std::to_string(pct(s.wins, s.n)) + "% win rate", 1.1f);
+        if (s.mostDay >= 3) line(fBig, 28, 178, MUTED, "Biggest day: " + std::to_string(s.mostDay) + " games on " + dateText(s.dayAt, "%B %d"), 1.5f);
+        break;
+    }
+    case Champs: {
+        line(fBig, 36, -390, TEXT, "Your champions", 0);
+        int n = std::min<int>(5, (int)s.top.size());
+        float gap = 14 * u, cw = std::min(236 * u, (sz.x * 0.94f - gap * (n - 1)) / std::max(n, 1)), full = n * cw + (n - 1) * gap;
+        for (int i = 0; i < n; i++) {
+            const Story::C& c = s.top[i];
+            float a = in(0.15f + 0.14f * (n - 1 - i), 0.7f), h = (i == 0 ? 560 : 500 - i * 14) * u; // the favourite lands last and stands tallest
+            ImVec2 p(cx - full / 2 + i * (cw + gap), cy - h / 2 + 20 * u + (1 - a) * 60 * u), q(p.x + cw, p.y + h);
+            dl->AddRectFilled(p, q, U(P(0.8f * a)), 14 * u);
+            artFill(dl, champArt(c.id, "uncenteredSplashPath"), p, q, a, 14 * u);
+            dl->AddRectFilledMultiColor(ImVec2(p.x, q.y - 190 * u), q, U(T().bottom, 0), U(T().bottom, 0), U(T().bottom, 0.96f * a), U(T().bottom, 0.96f * a));
+            dl->AddRect(p, q, U(i ? T().accent : gold, (i ? 0.5f : 1) * a), 14 * u, 0, (i ? 1.5f : 3) * u);
+            float mx = (p.x + q.x) / 2;
+            bigText(dl, fBig, 32 * u, mx, q.y - 112 * u, fade(i ? TEXT : gold, a), champName(c.id), cw - 16 * u);
+            bigText(dl, fBold, 20 * u, mx, q.y - 68 * u, fade(TEXT, a), std::to_string(c.n) + (c.n == 1 ? " game" : " games"));
+            bigText(dl, fBody, 18 * u, mx, q.y - 40 * u, fade(c.w * 2 >= c.n ? WIN : LOSS, a), std::to_string(pct(c.w, c.n)) + "% wins");
+        }
+        line(fBody, 22, 340, MUTED, std::to_string(s.champs) + " different champions in all", 1.1f);
+        break;
+    }
+    case Best: {
+        const Row& r = *s.best;
+        line(fBold, 24, -230, gold, "YOUR BEST GAME", 0);
+        line(fHuge, 84, -196, TEXT, champName(r.champ), 0.15f);
+        line(fHuge, 130, -90, gold, std::to_string(r.k) + " / " + std::to_string(r.de) + " / " + std::to_string(r.a), 0.45f);
+        line(fBig, 30, 80, TEXT, fmtInt(r.dmg) + " damage to champions in " + std::to_string((int)r.mins) + " minutes", 0.8f);
+        line(fBig, 26, 126, r.win ? WIN : LOSS, std::string(r.win ? "Victory" : "Defeat") + "  ·  " + dateText(r.created, "%B %d") + "  ·  " + r.queue, 1.0f);
+        break;
+    }
+    case Streak: {
+        line(fBig, 32, -220, MUTED, "Nobody could stop you for", 0);
+        line(fHuge, 170, -180, gold, std::to_string((int)std::lround(s.bestStreak * in(0.2f, 1.1f))) + " wins", 0.15f);
+        line(fBig, 32, 36, TEXT, "in a row", 0.5f);
+        int n = std::min(s.bestStreak, 20);
+        float q = 44 * u, x = cx - (n * (q + 8 * u) - 8 * u) / 2;
+        for (int i = 0; i < n; i++) {
+            float a = in(0.5f + 0.08f * i, 0.35f), r = q / 2 * a;
+            ImVec2 c(x + i * (q + 8 * u) + q / 2, cy + 130 * u);
+            dl->AddRectFilled(ImVec2(c.x - r, c.y - r), ImVec2(c.x + r, c.y + r), U(WIN, a), 8 * u);
+            ImVec2 ts = fBold->CalcTextSizeA(22 * u, FLT_MAX, 0, "W");
+            if (a > 0.8f) dl->AddText(fBold, 22 * u, ImVec2(c.x - ts.x / 2, c.y - ts.y / 2), U(rgb(0x06101f)), "W");
+        }
+        std::string f = dateText(s.streakFrom, "%B %d"), g = dateText(s.streakTo, "%B %d");
+        line(fBody, 22, 180, MUTED, f == g ? "all on " + f : f + " to " + g, 1.2f);
+        break;
+    }
+    case Augs: {
+        line(fBig, 32, -270, MUTED, "The augment you couldn't resist", 0);
+        const Story::C& a0 = s.augs[0];
+        auto draw = [&](int id, ImVec2 c, float r, float a) {
+            auto it = augs.find(id);
+            for (int g = 5; g >= 1; g--) dl->AddCircleFilled(c, r * (1 + g * 0.1f), U(fade(augCol(id), 0.06f * a)), 64);
+            dl->AddCircleFilled(c, r, U(P(0.9f * a)), 64);
+            icon(it == augs.end() ? "" : it->second.icon, c, r, augCol(id), a);
+        };
+        draw(a0.id, ImVec2(cx, cy - 110 * u), 92 * u * (0.7f + 0.3f * in(0.15f)), in(0.15f));
+        line(fHuge, 70, 10, augCol(a0.id), augName(a0.id), 0.4f);
+        line(fBig, 28, 100, TEXT, "taken in " + std::to_string(a0.n) + (a0.n == 1 ? " game" : " games") + ", winning " + std::to_string(pct(a0.w, a0.n)) + "%", 0.6f);
+        int n = std::min<int>(4, (int)s.augs.size() - 1);
+        for (int i = 0; i < n; i++) {
+            float a = in(0.9f + 0.12f * i), x = cx + (i - (n - 1) / 2.f) * 230 * u;
+            draw(s.augs[i + 1].id, ImVec2(x, cy + 215 * u), 34 * u, a);
+            bigText(dl, fBold, 19 * u, x, cy + 258 * u, fade(TEXT, a), augName(s.augs[i + 1].id), 220 * u);
+            bigText(dl, fBody, 17 * u, x, cy + 284 * u, fade(MUTED, a), std::to_string(s.augs[i + 1].n) + (s.augs[i + 1].n == 1 ? " game" : " games"));
+        }
+        break;
+    }
+    case Squad: {
+        line(fBig, 32, -270, MUTED, "You weren't alone", 0);
+        auto& [who, c] = s.mates[0];
+        line(fHuge, 96, -220, gold, who.substr(0, who.find('#')), 0.15f);
+        line(fBig, 30, -90, TEXT, std::to_string(c.n) + " games together, winning " + std::to_string(pct(c.w, c.n)) + "%", 0.5f);
+        for (size_t i = 1; i < s.mates.size() && i < 6; i++) {
+            auto& [mate, m] = s.mates[i];
+            float a = in(0.7f + 0.12f * i), y = cy + (-20 + (float)i * 58) * u, w = 620 * u;
+            ImVec2 p(cx - w / 2 - (1 - a) * 60 * u, y), q(p.x + w, y + 48 * u);
+            dl->AddRectFilled(p, q, U(P(0.75f * a)), 10 * u);
+            dl->AddRectFilled(p, ImVec2(p.x + w * m.n / (float)c.n * a, q.y), U(T().accent, 0.22f * a), 10 * u);
+            std::string nm = mate.substr(0, mate.find('#')), v = std::to_string(m.n) + " games  ·  " + std::to_string(pct(m.w, m.n)) + "%";
+            dl->AddText(fBold, 22 * u, ImVec2(p.x + 16 * u, y + 10 * u), U(fade(TEXT, a)), nm.c_str());
+            dl->AddText(fBody, 20 * u, ImVec2(q.x - 16 * u - fBody->CalcTextSizeA(20 * u, FLT_MAX, 0, v.c_str()).x, y + 12 * u), U(fade(MUTED, a)), v.c_str());
+        }
+        break;
+    }
+    case Medals: {
+        line(fBig, 36, -300, TEXT, "You unlocked " + std::to_string(s.medals.size()) + " of " + std::to_string(TROPHY_N) + " trophies", 0);
+        int n = std::min<int>(10, (int)s.medals.size()), per = std::min(5, n);
+        for (int i = 0; i < n; i++) {
+            const TrophyDef& d = TROPHIES[s.medals[i]];
+            int row = i / per, inRow = std::min(per, n - row * per);
+            float a = in(0.2f + 0.1f * i), x = cx + (i % per - (inRow - 1) / 2.f) * 236 * u, y = cy + (-120 + row * 250) * u;
+            medal(dl, ImVec2(x, y), 68 * u * (0.6f + 0.4f * a), d.tier, d.glyph, true, 1, a);
+            bigText(dl, fBold, 22 * u, x, y + 92 * u, fade(TEXT, a), d.name, 220 * u);
+            bigText(dl, fBody, 17 * u, x, y + 122 * u, fade(MUTED, a), d.how, 226 * u);
+        }
+        break;
+    }
+    case Card: {
+        float a = in(0, 0.7f), W = std::floor(std::min({1200 * u, sz.x * 0.9f, (sz.y - 260 * u) * 900 / 480})), H = std::floor(W * 480 / 900);
+        ImVec2 p(std::floor(cx - W / 2), std::floor(cy - H / 2 - 20 * u + (1 - a) * 40 * u));
+        drawWrappedCard(dl, s, p, W, H);
+        ImGuiStyle& st = ImGui::GetStyle();
+        float by = p.y + H + 16 * u, bw = ImGui::CalcTextSize("Save picture + copy").x + ImGui::CalcTextSize("Watch again").x + st.FramePadding.x * 4 + st.ItemSpacing.x;
+        ImGui::SetCursorScreenPos(ImVec2(cx - bw / 2, by));
+        if (button("Save picture + copy", true)) {
+            std::string safe;
+            for (char ch : name) safe += (isalnum((unsigned char)ch) || (unsigned char)ch >= 0x80) ? ch : '-';
+            g_capture = Capture{};
+            g_capture.pending = true, g_capture.x0 = p.x, g_capture.y0 = p.y, g_capture.x1 = p.x + W, g_capture.y1 = p.y + H;
+            g_capture.name = "LoLStats-wrapped-" + safe + "-" + dateText((double)time(nullptr) * 1000, "%Y%m%d-%H%M%S");
+        }
+        ImGui::SameLine();
+        if (ImGui::Button("Watch again")) storySlide = 0, storyAt = now();
+        if (g_capture.done) {
+            std::string m = g_capture.ok ? "Saved to Pictures\\LoL Stats and copied, ready to paste into Discord." : g_capture.result;
+            dl->AddText(ImVec2(cx - ImGui::CalcTextSize(m.c_str()).x / 2, by + ImGui::GetFrameHeight() + 8), U(g_capture.ok ? WIN : LOSS), m.c_str());
+        }
+        break;
+    }
+    }
+
+    // where you are, and how to move
+    int n = (int)slides.size();
+    float bw = std::min(90 * u, (sz.x * 0.7f) / n), x0 = cx - (n * bw + (n - 1) * 6 * u) / 2;
+    for (int i = 0; i < n; i++) {
+        ImVec2 p(x0 + i * (bw + 6 * u), o.y + 22 * u);
+        dl->AddRectFilled(p, ImVec2(p.x + bw, p.y + 4 * u), U(i <= storySlide ? gold : TEXT, i <= storySlide ? 0.95f : 0.22f), 2 * u);
+    }
+    const char* hint = kind == Card ? "Left arrow to go back  ·  Esc to close" : "Click or press Space for the next one  ·  Left arrow to go back  ·  Esc to close";
+    dl->AddText(ImVec2(cx - ImGui::CalcTextSize(hint).x / 2, e.y - 34 * u), U(MUTED, 0.7f), hint);
+    ImGui::SetCursorScreenPos(ImVec2(e.x - ImGui::CalcTextSize("Close").x - ImGui::GetStyle().FramePadding.x * 2 - 18, o.y + 14));
+    bool close = ImGui::Button("Close") || ImGui::IsKeyPressed(ImGuiKey_Escape);
+    int go = 0;
+    if (ImGui::IsKeyPressed(ImGuiKey_RightArrow) || ImGui::IsKeyPressed(ImGuiKey_Space)) go = 1;
+    if (ImGui::IsKeyPressed(ImGuiKey_LeftArrow) || ImGui::IsKeyPressed(ImGuiKey_Backspace)) go = -1;
+    if (ImGui::IsMouseClicked(0) && !ImGui::IsAnyItemHovered() && kind != Card && now() - storyAt > 0.15) go = ImGui::GetIO().MousePos.x < o.x + sz.x * 0.25f ? -1 : 1; // the left quarter goes back
+    int to = std::clamp(storySlide + go, 0, n - 1);
+    if (to != storySlide) storySlide = to, storyAt = now(), g_capture.done = false;
+    if (close) storyOpen = false, ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
 }
 
 // ---------- today's session ----------
@@ -3603,7 +4388,7 @@ static void applyLook() {
 void dashboardTick() { poll(); }
 
 // Skeleton panels with a light band sweeping across while the first data loads.
-static void shimmerBox(float w, float h, float round = 8) {
+static void shimmerBox(float w, float h, float round) {
     ImDrawList* dl = ImGui::GetWindowDrawList();
     ImVec2 o = ImGui::GetCursorScreenPos(), b(o.x + w, o.y + h);
     dl->AddRectFilled(o, b, U(TEXT, 0.06f), round);
@@ -3630,6 +4415,10 @@ static void loadingSkeleton(float w) {
 }
 
 static void celebrationOverlay() {
+    if (now() - celebrateAt > (celebrateGold ? 3.5 : 4.5) && !celebrateNext.empty()) {
+        std::tie(celebrateText, celebrateGold) = celebrateNext.front();
+        celebrateNext.pop_front(), celebrateAt = now();
+    }
     float age = (float)(now() - celebrateAt), dur = celebrateGold ? 3.5f : 4.5f;
     if (age < 0 || age > dur) return;
     ImDrawList* dl = ImGui::GetForegroundDrawList();
@@ -3664,6 +4453,7 @@ static void celebrationOverlay() {
     float pop = calm ? 1 : std::min(1.f, age / 0.25f), scale = 0.6f + 0.4f * pop + (calm ? 0 : 0.08f * sinf(std::min(age, 0.6f) * 5.2f));
     float fs = f->LegacySize * scale * (celebrateGold ? 1.6f : 1.2f);
     ImVec2 ts = f->CalcTextSizeA(fs, FLT_MAX, 0, celebrateText.c_str());
+    if (ts.x > sz.x * 0.8f) fs *= sz.x * 0.8f / ts.x, ts = f->CalcTextSizeA(fs, FLT_MAX, 0, celebrateText.c_str()); // a long trophy name in a small window
     ImVec2 p(sz.x / 2 - ts.x / 2, sz.y * 0.4f - ts.y / 2);
     dl->AddRectFilled(ImVec2(p.x - 40, p.y - 18), ImVec2(p.x + ts.x + 40, p.y + ts.y + 18), U(ImVec4(0.02f, 0.03f, 0.06f, 1), 0.72f * fade), 14);
     dl->AddRect(ImVec2(p.x - 40, p.y - 18), ImVec2(p.x + ts.x + 40, p.y + ts.y + 18), U(celebrateGold ? gold : T().accent, fade), 14, ImDrawFlags_None, 2.f);
@@ -3675,7 +4465,7 @@ void dashboardFrame() {
     readReduceMotion();
     applyLook();
     panelCount = 0;
-    drawBackground();
+    drawBackground(ImGui::GetBackgroundDrawList());
     ImGuiViewport* vp = ImGui::GetMainViewport();
     ImGui::SetNextWindowPos(vp->WorkPos);
     ImGui::SetNextWindowSize(vp->WorkSize);
@@ -3705,6 +4495,9 @@ void dashboardFrame() {
         if (!strcmp(v, "csv") && !season.empty() && staticLoaded && !csvDone) csvDone = true, fprintf(stderr, "csv: %s\n", exportCsv().c_str());
         if (!strncmp(v, "aug:", 4) && !D.is_null() && !openAug) openAug = atoi(v + 4);
         if (!strcmp(v, "season")) ImGui::SetScrollY(1000);
+        static bool told = false;
+        if (!strncmp(v, "story:", 6) && !season.empty() && staticLoaded && !told) told = true, openStory();
+        if (!strcmp(v, "trophy") && !told && !D.is_null() && now() - renderAt > 6) told = true, celebrate("Trophy unlocked:  Untouchable", true);
         if (!strcmp(v, "goals")) goalsEdit = true;
         static bool party = false; // testing: show a celebration
         if (!party && !D.is_null() && (!strcmp(v, "celebrate") || !strcmp(v, "penta")) && now() - renderAt > atof(getenv("LOLSTATS_SHOT_SECONDS") ? getenv("LOLSTATS_SHOT_SECONDS") : "13") - 1.6) party = true, !strcmp(v, "penta") ? celebrate("PENTAKILL", true) : celebrate("Rank up!  Gold II", false);
@@ -3756,6 +4549,9 @@ void dashboardFrame() {
         ImGui::Spacing();
         if (shown.empty() && !season.empty()) {
             seasonSection();
+            whenYouWin();
+            ImGui::Spacing();
+            trophySection();
             ImGui::Spacing();
             augmentSection();
             ImGui::Spacing();
@@ -3776,6 +4572,7 @@ void dashboardFrame() {
     augmentPage();
     reportCardWindow();
     shareCardWindow();
+    storyWindow();
     settingsWindow();
     discordWeekly();
     goalsWindow();

@@ -212,7 +212,10 @@ func handleData(w http.ResponseWriter, r *http.Request) {
 
 	result := map[string]json.RawMessage{}
 	eps := endpoints
-	if player := strings.TrimSpace(r.URL.Query().Get("player")); player != "" {
+	owner := c.Port + c.Token
+	fresh := r.URL.Query().Get("fresh") != "" // right after a game, or Refresh was pressed
+	player := strings.TrimSpace(r.URL.Query().Get("player"))
+	if player != "" {
 		// Another player: the client's own profile lookup, so only what the in-client profile shows.
 		if len(player) > 40 || !strings.Contains(player, "#") {
 			writeJSONError(w, 400, "Type a Riot ID like Name#TAG")
@@ -241,27 +244,62 @@ func handleData(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	lost := false // set if any request failed to reach the client at all
-	var mu sync.Mutex
-	var wg sync.WaitGroup
-	for key, path := range eps {
-		wg.Add(1)
-		go func(key, path string) {
-			defer wg.Done()
-			data, err := lcuJSON(c, path)
-			mu.Lock()
-			defer mu.Unlock()
-			if err != nil {
-				log.Printf("  (skipped %s: %v)", key, err)
-				var te transportErr
-				if errors.As(err, &te) {
-					lost = true
-				}
-				return
-			}
-			result[key] = data
-		}(key, path)
+	failed := func(key string, err error) {
+		log.Printf("  (skipped %s: %v)", key, err)
+		var te transportErr
+		if errors.As(err, &te) {
+			lost = true
+		}
 	}
-	wg.Wait()
+	var me struct {
+		Puuid string `json:"puuid"`
+	}
+	if player == "" { // who is logged in decides which remembered answers still count
+		raw, err := lcuJSON(c, endpoints["summoner"])
+		if err != nil {
+			failed("summoner", err)
+		} else {
+			result["summoner"] = raw
+			json.Unmarshal(raw, &me)
+			reads.use(owner + me.Puuid)
+		}
+	}
+	pending := map[string]*reading{}
+	for key, path := range eps {
+		if result["summoner"] == nil || key == "summoner" {
+			continue
+		}
+		ttl := reuseFor[key]
+		if fresh && ttl == gameTTL {
+			ttl = 0
+		}
+		rc := &reads
+		if player != "" && ttl != patchTTL { // someone else's answers are always read anew and never mixed with yours
+			rc = &readCache{m: map[string]*reading{}}
+		}
+		pending[key] = rc.get(key, ttl, func() (json.RawMessage, error) { return lcuJSON(c, path) })
+	}
+	partial := false
+	start := time.Now()
+	for key, e := range pending {
+		if key == "matches" && player == "" {
+			continue // last: it gets whatever is left of slowWait
+		}
+		if e.wait(0); e.err != nil {
+			failed(key, e.err)
+			continue
+		}
+		result[key] = e.data
+	}
+	if e := pending["matches"]; e != nil && player == "" {
+		if !e.wait(max(slowWait-time.Since(start), time.Millisecond)) {
+			partial = true
+		} else if e.err != nil {
+			failed("matches", e.err)
+		} else {
+			result["matches"] = e.data
+		}
+	}
 
 	// A partial answer (client disappeared mid-refresh) must not replace a good
 	// dashboard with empty sections, so treat it like no answer at all.
@@ -274,20 +312,35 @@ func handleData(w http.ResponseWriter, r *http.Request) {
 		json.NewEncoder(w).Encode(map[string]string{"error": msg})
 		return
 	}
-	if r.URL.Query().Get("player") == "" { // your own account: save new games + LP, send the whole season
-		var me struct {
-			Puuid string `json:"puuid"`
-		}
-		json.Unmarshal(result["summoner"], &me)
+	if player == "" { // your own account: save new games + LP, send the whole season
 		if h := recordHistory(me.Puuid, result["matches"], result["ranked"]); h != nil {
 			result["history"] = h
+			if result["matches"] == nil { // still loading, or the client couldn't read it: show the saved games
+				if s := standIn(h); s != nil {
+					result["matches"] = s
+				}
+			}
 			metPuuid = me.Puuid
 			if os.Getenv("LOLSTATS_SHOT") == "" { // a test copy must not scan beside the real app: both write the same file
 				go scanMet(me.Puuid)
 			}
 		}
 	}
-	json.NewEncoder(w).Encode(result)
+	if partial {
+		result["partial"] = json.RawMessage("true")
+	}
+	body, err := json.Marshal(result)
+	if err != nil {
+		writeJSONError(w, 502, "The League client sent something unreadable")
+		return
+	}
+	tag := bodyTag(body)
+	if r.URL.Query().Get("have") == tag { // nothing changed since the window's last answer
+		json.NewEncoder(w).Encode(map[string]any{"same": true})
+		return
+	}
+	w.Write([]byte(`{"tag":"` + tag + `",`)) // result always holds at least the summoner, so the rest follows the comma
+	w.Write(body[1:])
 }
 
 // ---------- static game data (cached) and on-demand details ----------
@@ -680,6 +733,7 @@ func main() {
 	mux.HandleFunc("/api/static", handleStatic)
 	mux.HandleFunc("/api/champion/", handleChampion)
 	mux.HandleFunc("/api/game/", handleGame)
+	mux.HandleFunc("/api/timeline/", handleTimeline)
 	mux.HandleFunc("/asset/", handleAsset)
 	mux.HandleFunc("/api/live", handleLive)
 	mux.HandleFunc("/api/augstats", handleAugStats)

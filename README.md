@@ -36,6 +36,14 @@ engine does the talking to the League client:
 - **Report card** after every game: a grade from D to S+ comparing your KDA, CS, damage,
   gold, vision and deaths with your own average on that champion, plus personal bests.
   Any game's card is also in its details
+- **Gold timeline** in the report card: your team's gold lead minute by minute, with your kills,
+  deaths and assists and every tower, dragon and baron (read after the game, for games the client
+  kept a record of; Arena has none)
+- **Trophies**: 30 badges unlocked by your saved games, on a shelf with the date you got each one
+  and how far along the rest are
+- **When you win**: your win rate by time of day, weekday, game of the session and the game
+  before. It only calls out a pattern when it's unlikely to be luck
+- **Season wrapped**: your saved games as a full-screen story, with a picture to share at the end
 - **Friends**: who's online, in a lobby, in queue or in game (and on which champion).
   Click a friend to see their stats
 - **Match found alert**: a Windows notification when a match pops while you're in another
