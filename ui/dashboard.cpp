@@ -96,7 +96,7 @@ struct Asset {
     std::string name, icon, rarity;
 };
 static std::unordered_map<int, Asset> items, spells, perks, augs;
-static bool staticLoaded = false;
+static bool staticLoaded = false, staticLive = false; // live = from the League client, not the stand-in from its install folder
 
 struct Row {
     json g, p, st;
@@ -159,12 +159,12 @@ static std::string champIcon(int id) {
 static const json* champDetails(int id) {
     if (!id) return nullptr;
     if (auto it = champData.find(id); it != champData.end()) return &it->second;
+    static std::unordered_map<int, double> retryAt; // a failed read is tried again after 10 s, not remembered as "nothing"
     auto& r = champReq[id];
-    if (!r) r = fetch("/api/champion/" + std::to_string(id));
-    if (r->ready()) {
-        json j = r->resp.status == 200 ? r->resp.data() : json::object();
-        champData[id] = j.is_object() ? j : json::object();
-        return &champData[id];
+    if (!r && now() >= retryAt[id]) r = fetch("/api/champion/" + std::to_string(id));
+    if (r && r->ready()) {
+        if (r->resp.status == 200 && r->resp.data().is_object()) return &(champData[id] = r->resp.data());
+        r.reset(), retryAt[id] = now() + 10;
     }
     return nullptr;
 }
@@ -248,7 +248,7 @@ static void loadStatic(const json& d) {
     idx(arr(d, "spells"), spells, "name", "iconPath");
     idx(arr(d, "perks"), perks, "name", "iconPath");
     if (d.contains("augments") && d["augments"].is_array()) idx(d["augments"], augs, "nameTRA", "augmentSmallIconPath");
-    staticLoaded = true;
+    staticLoaded = true, staticLive = truthy(d, "live");
 }
 
 static bool wantFresh = false; // re-read matches and rank now: Refresh was pressed or a game just ended
@@ -400,11 +400,11 @@ static void poll() {
         if (f.is_array()) friendsData = f;
         friendsReq.reset(), nextFriends = t + 15;
     }
-    static double nextStatic = 0; // item, spell, rune and augment names/icons; retried every 10 s until it works
-    if (!staticLoaded && !staticReq && !D.is_null() && t >= nextStatic) staticReq = fetch("/api/static");
+    static double nextStatic = 0; // item, spell, rune and augment names/icons; retried every 10 s until it works, and every minute while League is closed
+    if (!staticLive && !staticReq && !D.is_null() && t >= nextStatic) staticReq = fetch("/api/static");
     if (staticReq && staticReq->ready()) {
         if (staticReq->resp.status == 200) loadStatic(staticReq->resp.data());
-        staticReq.reset(), nextStatic = t + 10;
+        staticReq.reset(), nextStatic = t + (staticLoaded ? 60 : 10);
     }
     if (!scoutReq && t >= nextScout) scoutReq = fetch("/api/scout");
     if (scoutReq && scoutReq->ready()) {

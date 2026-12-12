@@ -121,9 +121,11 @@ var lcuHTTP = &http.Client{
 // client returns cached connection details, discovering them only when needed. Discovery is
 // expensive (it spawns PowerShell on Windows), so it must never run once per request.
 var (
-	credsMu  sync.Mutex
-	credsVal *lcuCreds
-	credsAt  time.Time
+	credsMu   sync.Mutex
+	credsVal  *lcuCreds
+	credsAt   time.Time
+	missedAt  time.Time // last lookup that found nothing
+	missedErr error
 )
 
 func client() (*lcuCreds, error) {
@@ -132,8 +134,12 @@ func client() (*lcuCreds, error) {
 	if credsVal != nil && time.Since(credsAt) < 10*time.Minute {
 		return credsVal, nil
 	}
+	if time.Since(missedAt) < 3*time.Second { // a lookup takes over a second: while League is closed, waiting callers share one answer
+		return nil, missedErr
+	}
 	c, err := findClient()
 	if err != nil {
+		missedAt, missedErr = time.Now(), err
 		return nil, err
 	}
 	credsVal, credsAt = c, time.Now()
@@ -365,16 +371,15 @@ func writeJSONError(w http.ResponseWriter, code int, msg string) {
 }
 
 // slim fetches one of the client's big asset lists and keeps only id, name and icon.
-func slim(c *lcuCreds, path string) ([]slimAsset, error) {
-	raw, err := lcuJSON(c, path)
+func slim(path string) (out []slimAsset, live bool, err error) {
+	raw, live, err := gameData(path)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
-	var out []slimAsset
 	if err := json.Unmarshal(raw, &out); err != nil {
-		return nil, fmt.Errorf("%s: %v", path, err)
+		return nil, false, fmt.Errorf("%s: %v", path, err)
 	}
-	return out, nil
+	return out, live, nil
 }
 
 type augAsset struct {
@@ -386,9 +391,9 @@ type augAsset struct {
 
 // loadAugments reads the client's augment list (ARAM: Mayhem and Arena). It is optional:
 // on failure it logs and returns nil so callers still work without names/icons.
-func loadAugments(c *lcuCreds) []augAsset {
+func loadAugments() []augAsset {
 	var out []augAsset
-	if raw, err := lcuJSON(c, "/lol-game-data/assets/v1/cherry-augments.json"); err != nil {
+	if raw, _, err := gameData("/lol-game-data/assets/v1/cherry-augments.json"); err != nil {
 		log.Printf("  (augment list unavailable: %v)", err)
 	} else if err := json.Unmarshal(raw, &out); err != nil {
 		log.Printf("  (augment list unreadable: %v)", err)
@@ -411,27 +416,28 @@ func augNameFromIcon(icon string) string {
 }
 
 // handleStatic serves item, summoner-spell and rune names/icons, fetched from the client
-// once and cached (they only change with a patch).
+// once and cached (they only change with a patch). While League is closed they come from its install folder,
+// marked "live":false so the window asks again later.
 func handleStatic(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	staticMu.Lock()
 	defer staticMu.Unlock()
 	if staticData == nil || time.Since(staticAt) > 6*time.Hour {
-		c, err := client()
-		if err != nil {
-			writeJSONError(w, 503, err.Error())
-			return
-		}
-		items, err1 := slim(c, "/lol-game-data/assets/v1/items.json")
-		spells, err2 := slim(c, "/lol-game-data/assets/v1/summoner-spells.json")
-		perks, err3 := slim(c, "/lol-game-data/assets/v1/perks.json")
+		items, live1, err1 := slim("/lol-game-data/assets/v1/items.json")
+		spells, live2, err2 := slim("/lol-game-data/assets/v1/summoner-spells.json")
+		perks, live3, err3 := slim("/lol-game-data/assets/v1/perks.json")
 		if err := errors.Join(err1, err2, err3); err != nil {
 			log.Printf("  (static game data unavailable: %v)", err)
 			writeJSONError(w, 503, "static game data unavailable")
 			return
 		}
-		staticData, _ = json.Marshal(map[string]any{"items": items, "spells": spells, "perks": perks, "augments": loadAugments(c)})
-		staticAt = time.Now()
+		live := live1 && live2 && live3
+		data, _ := json.Marshal(map[string]any{"items": items, "spells": spells, "perks": perks, "augments": loadAugments(), "live": live})
+		if !live {
+			w.Write(data)
+			return
+		}
+		staticData, staticAt = data, time.Now()
 	}
 	w.Header().Set("Cache-Control", "max-age=3600")
 	w.Write(staticData)
@@ -455,16 +461,16 @@ func handleChampion(w http.ResponseWriter, r *http.Request) {
 	data, hit := champCache[id]
 	champMu.Unlock()
 	if !hit {
-		c, err := client()
+		raw, live, err := gameData(fmt.Sprintf("/lol-game-data/assets/v1/champions/%d.json", id))
 		if err != nil {
 			writeJSONError(w, 503, err.Error())
 			return
 		}
-		data, err = lcuJSON(c, fmt.Sprintf("/lol-game-data/assets/v1/champions/%d.json", id))
-		if err != nil {
-			writeJSONError(w, 502, err.Error())
+		if !live {
+			w.Write(raw)
 			return
 		}
+		data = raw
 		champMu.Lock()
 		champCache[id] = data
 		champMu.Unlock()
@@ -506,7 +512,7 @@ var (
 	assetSize  int
 )
 
-// handleAsset proxies icons and splash art from the client, caching them in memory (they never
+// handleAsset serves icons and splash art from League's install folder, or else from the client, caching them in memory (they never
 // change within a session) so the page doesn't wait on the client for each one.
 func handleAsset(w http.ResponseWriter, r *http.Request) {
 	path := strings.TrimPrefix(r.URL.Path, "/asset")
@@ -515,6 +521,12 @@ func handleAsset(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	w.Header().Set("Cache-Control", "public, max-age=86400, immutable")
+	if b, err := installedAsset(path); err == nil {
+		w.Header().Set("Content-Type", http.DetectContentType(b))
+		w.Header().Set("X-Cache", "DISK")
+		w.Write(b)
+		return
+	}
 	assetMu.Lock()
 	hit, ok := assetCache[path]
 	assetMu.Unlock()
@@ -712,7 +724,7 @@ func handleAugStats(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 	meta := map[int]augAsset{}
-	for _, a := range loadAugments(c) {
+	for _, a := range loadAugments() {
 		meta[a.ID] = a
 	}
 	augStatsJSON, _ = json.Marshal(buildAugStats(games, names, meta))
