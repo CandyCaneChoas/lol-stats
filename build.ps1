@@ -7,6 +7,23 @@ $version = [regex]::Match((Get-Content update.go -Raw), 'appVersion = "([^"]+)"'
 if (-not $version) { throw 'appVersion not found in update.go' }
 New-Item -ItemType Directory -Force build\obj | Out-Null
 
+if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
+  $env:Path += ';' + (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\BrechtSanders.WinLibs*\mingw64\bin" -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
+}
+if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) { throw 'g++ not found (winget install BrechtSanders.WinLibs.POSIX.UCRT)' }
+
+# --- icon and file details (the .syso is picked up by go build) ---
+function Build-Details($out, $file, $desc) {
+  $rc = "#define VER $($version -replace '\.', ','),0`n#define VERSTR `"$version`"`n#define FILEDESC `"$desc`"`n#define FILENAME `"$file`"`n#include `"app.rc`"`n"
+  [IO.File]::WriteAllText("$PSScriptRoot\ui\details.tmp.rc", $rc)
+  windres ui\details.tmp.rc -I ui -O coff -o $out
+  $failed = $LASTEXITCODE
+  Remove-Item ui\details.tmp.rc
+  if ($failed) { throw 'windres failed' }
+}
+Build-Details 'rsrc_windows_amd64.syso' 'lolstats-engine.exe' 'LoL Stats data engine'
+Build-Details 'build\obj\app.res' 'LoLStats.exe' 'LoL Stats'
+
 # --- Go engine ---
 go test ./...
 if ($LASTEXITCODE) { throw 'tests failed' }
@@ -14,10 +31,6 @@ go build -ldflags="-s -w -H windowsgui" -o build\lolstats-engine.exe .
 if ($LASTEXITCODE) { throw 'go build failed' }
 
 # --- C++ window ---
-if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) {
-  $env:Path += ';' + (Get-ChildItem "$env:LOCALAPPDATA\Microsoft\WinGet\Packages\BrechtSanders.WinLibs*\mingw64\bin" -ErrorAction SilentlyContinue | Select-Object -First 1).FullName
-}
-if (-not (Get-Command g++ -ErrorAction SilentlyContinue)) { throw 'g++ not found (winget install BrechtSanders.WinLibs.POSIX.UCRT)' }
 $inc = '-Iui/third_party', '-Iui/third_party/imgui', '-Iui/third_party/imgui/backends'
 # 32-bit characters so emoji in names and status messages render; NDEBUG: no debug asserts in release builds
 $defs = '-DIMGUI_USE_WCHAR32', '-DNDEBUG'
@@ -31,8 +44,6 @@ foreach ($f in 'core', 'main', 'dashboard', 'overlay') {
 }
 $jobs | Wait-Process
 if ($jobs | Where-Object { $_.ExitCode }) { throw 'C++ compile failed' }
-windres ui\app.rc -O coff -o build\obj\app.res
-if ($LASTEXITCODE) { throw 'windres failed' }
 g++ -static -mwindows -municode -o build\LoLStats.exe (Get-ChildItem build\obj\*.o).FullName build\obj\app.res -ld3d11 -ld3dcompiler -ldxgi -lwinhttp -ldwmapi -lgdi32 -lole32 -lshell32 -luuid -limm32
 if ($LASTEXITCODE) { throw 'link failed' }
 

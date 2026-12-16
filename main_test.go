@@ -191,11 +191,26 @@ func TestDiscord(t *testing.T) {
 		w.WriteHeader(204)
 	}))
 	defer srv.Close()
-	if err := postDiscord(srv.URL, "hello @everyone"); err != nil || got["content"] != "hello @everyone" || got["username"] != "LoL Stats" {
+	if err := postDiscord(srv.URL, "hello @everyone", nil); err != nil || got["content"] != "hello @everyone" || got["username"] != "LoL Stats" {
 		t.Fatalf("post = %v, body %v", err, got)
 	}
 	if got["allowed_mentions"] == nil {
 		t.Fatal("mentions must be disabled")
+	}
+	pic := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		f, _, err := r.FormFile("files[0]")
+		if err != nil {
+			t.Errorf("no picture: %v", err)
+			return
+		}
+		b, _ := io.ReadAll(f)
+		if string(b) != "PNG" || !strings.Contains(r.FormValue("payload_json"), `"parse":[]`) {
+			t.Errorf("picture %q, message %q", b, r.FormValue("payload_json"))
+		}
+	}))
+	defer pic.Close()
+	if err := postDiscord(pic.URL, "my week", []byte("PNG")); err != nil {
+		t.Fatal(err)
 	}
 }
 

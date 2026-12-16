@@ -125,6 +125,7 @@ static void saveShot(const char* file) {
 // ---------- services for the dashboard (core.h) ----------
 
 Capture g_capture;
+CardJob g_card;
 static bool showRequested = false;
 
 static std::wstring wide(const std::string& s) {
@@ -167,6 +168,78 @@ bool leagueInFront() {
 
 void requestShowWindow() { showRequested = true; }
 
+// Reads a rectangle of a texture back from the graphics card.
+static bool readPixels(ID3D11Texture2D* tex, int x0, int y0, int w, int h, std::vector<unsigned char>& rgba) {
+    D3D11_TEXTURE2D_DESC d;
+    tex->GetDesc(&d);
+    d.Usage = D3D11_USAGE_STAGING, d.BindFlags = 0, d.CPUAccessFlags = D3D11_CPU_ACCESS_READ, d.MiscFlags = 0;
+    ID3D11Texture2D* cpu = nullptr;
+    if (FAILED(dev->CreateTexture2D(&d, nullptr, &cpu))) return false;
+    ctx->CopyResource(cpu, tex);
+    D3D11_MAPPED_SUBRESOURCE m;
+    bool ok = SUCCEEDED(ctx->Map(cpu, 0, D3D11_MAP_READ, 0, &m));
+    if (ok) {
+        rgba.resize((size_t)w * h * 4);
+        for (int y = 0; y < h; y++) {
+            memcpy(&rgba[(size_t)y * w * 4], (const unsigned char*)m.pData + (size_t)(y0 + y) * m.RowPitch + x0 * 4, (size_t)w * 4);
+            for (int x = 0; x < w; x++) rgba[((size_t)y * w + x) * 4 + 3] = 255;
+        }
+        ctx->Unmap(cpu, 0);
+    }
+    cpu->Release();
+    return ok;
+}
+
+// One ImGui frame of g_card into a texture of its own; the visible window isn't touched.
+static bool cardFrame(std::vector<unsigned char>& rgba) {
+    D3D11_TEXTURE2D_DESC d{};
+    d.Width = g_card.w, d.Height = g_card.h, d.MipLevels = d.ArraySize = 1;
+    d.Format = DXGI_FORMAT_R8G8B8A8_UNORM, d.SampleDesc.Count = 1, d.BindFlags = D3D11_BIND_RENDER_TARGET;
+    ID3D11Texture2D* tex = nullptr;
+    ID3D11RenderTargetView* view = nullptr;
+    if (FAILED(dev->CreateTexture2D(&d, nullptr, &tex))) return false;
+    bool ok = SUCCEEDED(dev->CreateRenderTargetView(tex, nullptr, &view));
+    if (ok) {
+        ImGui_ImplDX11_NewFrame();
+        ImGui_ImplWin32_NewFrame();
+        ImGui::GetIO().DisplaySize = ImVec2((float)g_card.w, (float)g_card.h);
+        ImGui::NewFrame();
+        ImGui::SetNextWindowPos(ImVec2(0, 0));
+        ImGui::SetNextWindowSize(ImVec2((float)g_card.w, (float)g_card.h));
+        ImGui::PushStyleVar(ImGuiStyleVar_WindowPadding, ImVec2(0, 0));
+        ImGui::Begin("card", nullptr, ImGuiWindowFlags_NoDecoration | ImGuiWindowFlags_NoInputs | ImGuiWindowFlags_NoSavedSettings | ImGuiWindowFlags_NoBackground | ImGuiWindowFlags_NoFocusOnAppearing);
+        ImGui::PopStyleVar();
+        g_card.draw(ImVec2(0, 0));
+        ImGui::End();
+        ImGui::Render();
+        const float clear[4] = {0.008f, 0.024f, 0.051f, 1};
+        ctx->OMSetRenderTargets(1, &view, nullptr);
+        ctx->ClearRenderTargetView(view, clear);
+        ImGui_ImplDX11_RenderDrawData(ImGui::GetDrawData());
+        ID3D11RenderTargetView* none = nullptr;
+        ctx->OMSetRenderTargets(1, &none, nullptr);
+        ok = readPixels(tex, 0, 0, g_card.w, g_card.h, rgba);
+        view->Release();
+    }
+    tex->Release();
+    return ok;
+}
+
+// Runs g_card: one frame to make the art load, and 4 seconds later the real one.
+static void cardTick() {
+    static ULONGLONG at = 0;
+    if (!g_card.draw) return;
+    std::vector<unsigned char> rgba;
+    if (!at) { cardFrame(rgba), at = GetTickCount64() + 4000; return; }
+    if (GetTickCount64() < at) { imagesUpload(); return; }
+    std::string png;
+    if (cardFrame(rgba))
+        stbi_write_png_to_func([](void* out, void* data, int size) { ((std::string*)out)->append((const char*)data, size); }, &png, g_card.w, g_card.h, 4, rgba.data(), g_card.w * 4);
+    auto done = std::move(g_card.done);
+    g_card = {}, at = 0;
+    done(png);
+}
+
 // Copies g_capture's rectangle out of the frame just drawn: PNG in Pictures\LoL Stats + the clipboard.
 static void doCapture() {
     g_capture.pending = false, g_capture.done = true, g_capture.ok = false;
@@ -177,20 +250,10 @@ static void doCapture() {
     int x0 = std::max(0, (int)g_capture.x0), y0 = std::max(0, (int)g_capture.y0);
     int x1 = std::min((int)d.Width, (int)g_capture.x1), y1 = std::min((int)d.Height, (int)g_capture.y1), w = x1 - x0, h = y1 - y0;
     if (w <= 0 || h <= 0) { back->Release(); g_capture.result = "Nothing to save"; return; }
-    d.Usage = D3D11_USAGE_STAGING, d.BindFlags = 0, d.CPUAccessFlags = D3D11_CPU_ACCESS_READ, d.MiscFlags = 0;
-    ID3D11Texture2D* cpu = nullptr;
-    dev->CreateTexture2D(&d, nullptr, &cpu);
-    ctx->CopyResource(cpu, back);
+    std::vector<unsigned char> rgba;
+    bool read = readPixels(back, x0, y0, w, h, rgba);
     back->Release();
-    D3D11_MAPPED_SUBRESOURCE m;
-    std::vector<unsigned char> rgba((size_t)w * h * 4);
-    if (FAILED(ctx->Map(cpu, 0, D3D11_MAP_READ, 0, &m))) { cpu->Release(); g_capture.result = "Couldn't read the image"; return; }
-    for (int y = 0; y < h; y++) {
-        memcpy(&rgba[(size_t)y * w * 4], (const unsigned char*)m.pData + (size_t)(y0 + y) * m.RowPitch + x0 * 4, (size_t)w * 4);
-        for (int x = 0; x < w; x++) rgba[((size_t)y * w + x) * 4 + 3] = 255;
-    }
-    ctx->Unmap(cpu, 0);
-    cpu->Release();
+    if (!read) { g_capture.result = "Couldn't read the image"; return; }
 
     // PNG file
     wchar_t* pics = nullptr;
@@ -399,6 +462,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR args, int) {
             showRequested = false;
             if (!IsWindowVisible(hwnd) || IsIconic(hwnd)) ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOWNOACTIVATE);
         }
+        cardTick();
         if (!shot && (!IsWindowVisible(hwnd) || IsIconic(hwnd))) { // hidden in the tray: barely wake up
             MsgWaitForMultipleObjects(0, nullptr, FALSE, 250, QS_ALLINPUT);
             continue;

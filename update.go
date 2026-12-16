@@ -6,14 +6,13 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
-	"os/exec"
 	"strconv"
 	"strings"
 	"sync"
 	"time"
 )
 
-const appVersion = "2.0.1"
+const appVersion = "2.1.0"
 
 // updateRepo is the GitHub "owner/name" whose Releases page publishes new versions (tags like v1.2.0).
 // Empty = no update check: LoL Stats then never contacts the internet.
@@ -54,7 +53,7 @@ func handleUpdate(w http.ResponseWriter, r *http.Request) {
 		if newerVersion(latest, appVersion) {
 			out["latest"], out["url"] = latest, url
 			if r.Method == http.MethodPost && sameOrigin(r) {
-				exec.Command("rundll32", "url.dll,FileProtocolHandler", url).Start()
+				openPage(url)
 			}
 		}
 	}

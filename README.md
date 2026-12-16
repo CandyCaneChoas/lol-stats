@@ -41,6 +41,11 @@ engine does the talking to the League client:
   kept a record of; Arena has none)
 - **Trophies**: 30 badges unlocked by your saved games, on a shelf with the date you got each one
   and how far along the rest are
+- **Weekly challenges**: three goals every Monday, set from your own recent games
+- **Augment book**: every ARAM: Mayhem augment, lit up once you've taken it, with your games and win
+  rate. Riot's list doesn't say which are in the current patch, so a few may be retired
+- **Champion wall**: every champion with your mastery level and record on each
+- **Your banner**: pick any skin you own as the background of your profile
 - **When you win**: your win rate by time of day, weekday, game of the session and the game
   before. It only calls out a pattern when it's unlikely to be luck
 - **Season wrapped**: your saved games as a full-screen story, with a picture to share at the end
@@ -84,7 +89,7 @@ engine does the talking to the League client:
   data to a zip in `Documents\LoL Stats`. Restoring adds a backup's games to what you have and
   never removes any
 - **Weekly recap on Discord** (off by default): paste a webhook from your own Discord server in
-  Settings and your weekly recap is posted there every Monday
+  Settings and a picture of your week is posted there every Monday
 - A notification when the players-you've-met scan has read everyone
 - **Instant start**: the window opens on your last saved dashboard right away and updates it as
   soon as the League client answers

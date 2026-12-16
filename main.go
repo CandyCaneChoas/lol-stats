@@ -16,10 +16,7 @@ import (
 	"net/http"
 	"net/url"
 	"os"
-	"os/exec"
 	"path/filepath"
-	"regexp"
-	"runtime"
 	"sort"
 	"strconv"
 	"strings"
@@ -36,72 +33,40 @@ type lcuCreds struct {
 	Token string
 }
 
-var (
-	portRe  = regexp.MustCompile(`--app-port=["]?(\d+)`)
-	tokenRe = regexp.MustCompile(`--remoting-auth-token=["]?([\w-]+)`)
-)
-
 // findClient locates the running League client and returns its port + auth token.
 func findClient() (*lcuCreds, error) {
 	// Manual override (handy for testing / unusual setups).
 	if p, t := os.Getenv("LCU_PORT"), os.Getenv("LCU_TOKEN"); p != "" && t != "" {
 		return &lcuCreds{p, t}, nil
 	}
-
-	// 1) Ask Windows for the command line of the running client process.
-	if runtime.GOOS == "windows" {
-		cmd := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command",
-			`Get-CimInstance Win32_Process -Filter "name='LeagueClientUx.exe'" | Select-Object -ExpandProperty CommandLine`)
-		// The app has no console, so without this every lookup would pop up a PowerShell window.
-		cmd.SysProcAttr = &syscall.SysProcAttr{HideWindow: true, CreationFlags: 0x08000000} // CREATE_NO_WINDOW
-		out, err := cmd.Output()
-		if err == nil {
-			s := string(out)
-			pm, tm := portRe.FindStringSubmatch(s), tokenRe.FindStringSubmatch(s)
-			if pm != nil && tm != nil {
-				return &lcuCreds{pm[1], tm[1]}, nil
-			}
-		}
-	} else if runtime.GOOS == "darwin" {
-		out, err := exec.Command("sh", "-c", "ps -A -o args | grep LeagueClientUx").Output()
-		if err == nil {
-			s := string(out)
-			pm, tm := portRe.FindStringSubmatch(s), tokenRe.FindStringSubmatch(s)
-			if pm != nil && tm != nil {
-				return &lcuCreds{pm[1], tm[1]}, nil
-			}
-		}
-	}
-
-	// 2) Fall back to the lockfile in the install folder.
-	candidates := []string{}
 	if dir := os.Getenv("LOL_DIR"); dir != "" {
-		candidates = append(candidates, filepath.Join(dir, "lockfile"))
-	}
-	if exe, err := os.Executable(); err == nil {
-		candidates = append(candidates, filepath.Join(filepath.Dir(exe), "lockfile"))
-	}
-	for _, drive := range []string{"C", "D", "E", "F"} {
-		candidates = append(candidates,
-			drive+`:\Riot Games\League of Legends\lockfile`,
-			drive+`:\Program Files\Riot Games\League of Legends\lockfile`,
-			drive+`:\Games\Riot Games\League of Legends\lockfile`,
-		)
-	}
-	candidates = append(candidates, "/Applications/League of Legends.app/Contents/LoL/lockfile")
-
-	for _, path := range candidates {
-		data, err := os.ReadFile(path)
-		if err != nil {
-			continue
+		if c := readLockfile(dir); c != nil {
+			return c, nil
 		}
-		// Format: name:pid:port:password:protocol
-		parts := strings.Split(strings.TrimSpace(string(data)), ":")
-		if len(parts) >= 5 {
-			return &lcuCreds{parts[2], parts[3]}, nil
+	}
+	// The running client says where it's installed, and keeps its port and key in a file there. Asking for the
+	// process first means a file left behind by a crash is never used.
+	if exe, running := processPath("LeagueClientUx.exe"); running {
+		for _, dir := range append([]string{filepath.Dir(exe)}, leagueDirs()...) {
+			if c := readLockfile(dir); c != nil {
+				return c, nil
+			}
 		}
 	}
 	return nil, errors.New("League of Legends client not found - open the client and log in")
+}
+
+// readLockfile reads the client's "name:pid:port:password:protocol" file, or nil.
+func readLockfile(dir string) *lcuCreds {
+	data, err := os.ReadFile(filepath.Join(dir, "lockfile"))
+	if err != nil {
+		return nil
+	}
+	parts := strings.Split(strings.TrimSpace(string(data)), ":")
+	if len(parts) < 5 {
+		return nil
+	}
+	return &lcuCreds{parts[2], parts[3]}
 }
 
 // ---------- Talking to the client ----------
@@ -118,8 +83,7 @@ var lcuHTTP = &http.Client{
 	},
 }
 
-// client returns cached connection details, discovering them only when needed. Discovery is
-// expensive (it spawns PowerShell on Windows), so it must never run once per request.
+// client returns cached connection details, discovering them only when needed.
 var (
 	credsMu   sync.Mutex
 	credsVal  *lcuCreds
@@ -134,7 +98,7 @@ func client() (*lcuCreds, error) {
 	if credsVal != nil && time.Since(credsAt) < 10*time.Minute {
 		return credsVal, nil
 	}
-	if time.Since(missedAt) < 3*time.Second { // a lookup takes over a second: while League is closed, waiting callers share one answer
+	if time.Since(missedAt) < 3*time.Second { // while League is closed, callers share one answer
 		return nil, missedErr
 	}
 	c, err := findClient()
@@ -386,6 +350,7 @@ type augAsset struct {
 	ID     int    `json:"id"`
 	Name   string `json:"nameTRA"`
 	Icon   string `json:"augmentSmallIconPath"`
+	Large  string `json:"augmentLargeIconPath"`
 	Rarity string `json:"rarity"`
 }
 
@@ -761,6 +726,7 @@ func main() {
 	mux.HandleFunc("/api/discord", handleDiscord)
 	mux.HandleFunc("/api/averages", handleAverages)
 	mux.HandleFunc("/api/phase", handlePhase)
+	mux.HandleFunc("/api/skins", handleSkins)
 
 	// Listen only on this computer, on a free port.
 	ln, err := net.Listen("tcp", "127.0.0.1:0")

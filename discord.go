@@ -1,6 +1,6 @@
 package main
 
-// Weekly recap to Discord: the window builds the text once a week and asks the engine to post it to the
+// Weekly recap to Discord: the window builds the text and a picture once a week and asks the engine to post it to the
 // webhook you set up. Nothing is sent unless you turned it on in Settings and pasted a Discord webhook.
 
 import (
@@ -8,6 +8,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
 	"strings"
 	"time"
@@ -24,13 +25,24 @@ func validWebhook(u string) bool {
 	return false
 }
 
-func postDiscord(webhook, text string) error {
+// postDiscord posts text, with a PNG under it if there is one.
+func postDiscord(webhook, text string, png []byte) error {
 	if len(text) > 1900 {
 		text = text[:1900]
 	}
 	b, _ := json.Marshal(map[string]any{"username": "LoL Stats", "content": text, "allowed_mentions": map[string]any{"parse": []string{}}})
-	cl := http.Client{Timeout: 15 * time.Second}
-	resp, err := cl.Post(webhook, "application/json", bytes.NewReader(b))
+	body, ctype := bytes.NewBuffer(b), "application/json"
+	if len(png) > 0 {
+		body = &bytes.Buffer{}
+		form := multipart.NewWriter(body)
+		form.WriteField("payload_json", string(b))
+		part, _ := form.CreateFormFile("files[0]", "recap.png") // writing to memory can't fail
+		part.Write(png)
+		form.Close()
+		ctype = form.FormDataContentType()
+	}
+	cl := http.Client{Timeout: 30 * time.Second}
+	resp, err := cl.Post(webhook, ctype, body)
 	if err != nil {
 		return err
 	}
@@ -42,15 +54,18 @@ func postDiscord(webhook, text string) error {
 	return nil
 }
 
-// handleDiscord: POST {"text": "..."} posts the recap, only when the setting is on.
+// handleDiscord: POST {"text": "...", "image": base64 PNG or nothing} posts the recap, only when the setting is on.
 func handleDiscord(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", "application/json")
 	if r.Method != http.MethodPost || !sameOrigin(r) {
 		http.Error(w, "forbidden", 403)
 		return
 	}
-	var in struct{ Text string }
-	if json.NewDecoder(io.LimitReader(r.Body, 8192)).Decode(&in) != nil || strings.TrimSpace(in.Text) == "" {
+	var in struct {
+		Text  string
+		Image []byte
+	}
+	if json.NewDecoder(io.LimitReader(r.Body, 12<<20)).Decode(&in) != nil || strings.TrimSpace(in.Text) == "" {
 		writeJSONError(w, 400, "nothing to post")
 		return
 	}
@@ -61,7 +76,7 @@ func handleDiscord(w http.ResponseWriter, r *http.Request) {
 		writeJSONError(w, 409, "Discord posting is off, or the webhook address isn't a Discord webhook")
 		return
 	}
-	if err := postDiscord(s.DiscordWebhook, in.Text); err != nil {
+	if err := postDiscord(s.DiscordWebhook, in.Text, in.Image); err != nil {
 		writeJSONError(w, 502, err.Error())
 		return
 	}

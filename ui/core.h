@@ -67,3 +67,12 @@ struct Capture {
     bool ok = false;
 };
 extern Capture g_capture;
+
+// Draw a picture without showing it; works while the window is hidden in the tray. draw() is called in an empty window
+// of that size, twice (the first time makes its art load). done() gets the PNG, or "" if it didn't work.
+struct CardJob {
+    int w = 0, h = 0;
+    std::function<void(ImVec2 origin)> draw;
+    std::function<void(const std::string& png)> done;
+};
+extern CardJob g_card;

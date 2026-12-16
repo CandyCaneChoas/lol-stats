@@ -93,7 +93,7 @@ static void readReduceMotion() {
 // ---------- data ----------
 
 struct Asset {
-    std::string name, icon, rarity;
+    std::string name, icon, rarity, big; // big = the large picture, augments only
 };
 static std::unordered_map<int, Asset> items, spells, perks, augs;
 static bool staticLoaded = false, staticLive = false; // live = from the League client, not the stand-in from its install folder
@@ -223,6 +223,8 @@ static json lpHistory;          // ranked snapshots: {t, queue, tier, div, lp, w
 
 static void buildTrophies();
 static void checkTrophies();
+static void buildChallenges();
+static void checkChallenges();
 static std::string dateText(double ms, const char* fmt);
 static void buildRows() {
     champs.clear(), queues.clear(), rows.clear(), real.clear(), season.clear();
@@ -238,11 +240,12 @@ static void buildRows() {
     }
     lpHistory = arr(h, "lp");
     buildTrophies();
+    buildChallenges();
 }
 
 static void loadStatic(const json& d) {
     auto idx = [](const json& arr, std::unordered_map<int, Asset>& m, const char* nameK, const char* iconK) {
-        for (const json& x : arr) m[(int)num(x, "id")] = {str(x, nameK), str(x, iconK), str(x, "rarity")};
+        for (const json& x : arr) m[(int)num(x, "id")] = {str(x, nameK), str(x, iconK), str(x, "rarity"), str(x, "augmentLargeIconPath")};
     };
     idx(arr(d, "items"), items, "name", "iconPath");
     idx(arr(d, "spells"), spells, "name", "iconPath");
@@ -347,6 +350,7 @@ static void poll() {
                     }
                     knownInit = true;
                     checkTrophies(); // after a pentakill or record, so they celebrate in that order
+                    checkChallenges();
                 }
             }
             shown = player, errorMsg.clear(), updatedAt = t;
@@ -514,12 +518,12 @@ static void bar(float frac, float w, float h, ImVec4 c) {
 }
 
 // Image filling a rect (cropped to its aspect), faded by `alpha`: background art for panels and rows.
-static void artFill(ImDrawList* dl, const std::string& path, ImVec2 a, ImVec2 b, float alpha, float rounding = 0, float srcAspect = 1.7f) {
+static void artFill(ImDrawList* dl, const std::string& path, ImVec2 a, ImVec2 b, float alpha, float rounding = 0, float srcAspect = 1.7f, float top = 0.6f) {
     ImTextureID id = image(path);
     if (!id) return;
     float w = b.x - a.x, h = b.y - a.y, want = w / h;
     ImVec2 uv0(0, 0), uv1(1, 1);
-    if (want > srcAspect) { float cut = (1 - srcAspect / want) / 2; uv0.y = cut * 0.6f, uv1.y = 1 - cut * 1.4f; } // keep faces (top-weighted)
+    if (want > srcAspect) { float cut = (1 - srcAspect / want) / 2; uv0.y = cut * top, uv1.y = 1 - cut * (2 - top); } // keep faces (top-weighted)
     else { float cut = (1 - want / srcAspect) / 2; uv0.x = cut, uv1.x = 1 - cut; }
     dl->AddImageRounded(id, a, b, uv0, uv1, U(ImVec4(1, 1, 1, alpha)), rounding);
 }
@@ -592,6 +596,8 @@ static void augIcon(int id, float size) {
 static std::string augName(int id) { auto it = augs.find(id); return it == augs.end() || it->second.name.empty() ? "Augment " + std::to_string(id) : it->second.name; }
 static ImVec4 augCol(int id) { auto it = augs.find(id); return it == augs.end() ? TEXT : rarityColor(it->second.rarity); }
 static int openAug = 0; // the augment page being shown, or 0
+static bool bookOpen = false, wallOpen = false, bannerOpen = false; // the augment book, champion wall and banner picker
+static const json& myBanner();
 static void augLink(int id) { // an augment's name that opens its page
     textCol(augCol(id), augName(id));
     if (ImGui::IsItemHovered()) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
@@ -962,6 +968,7 @@ static void header() {
 static float pageW; // content width this frame
 
 static void profileSection() {
+    std::string banner = shown.empty() ? str(myBanner(), "splash") : ""; // the skin you picked, if any
     const json& s = obj(D, "summoner");
     std::string name = str(s, "gameName", str(s, "displayName", "Summoner")), tag = str(s, "tagLine");
     int level = (int)num(s, "summonerLevel");
@@ -984,9 +991,13 @@ static void profileSection() {
         ImDrawList* dl = ImGui::GetWindowDrawList();
         ImVec2 a = ImGui::GetWindowPos(), b(a.x + ImGui::GetWindowWidth(), a.y + ImGui::GetWindowHeight());
         float w = ImGui::GetWindowWidth();
-        artFill(dl, champArt(artChamp, "uncenteredSplashPath"), ImVec2(a.x + w * 0.45f, a.y), b, 0.45f * intro(0.2f), 10);
-        dl->AddRectFilledMultiColor(ImVec2(a.x + w * 0.45f, a.y), b, U(P(1)), U(P(0)),
-                                    U(P(0)), U(P(1)));
+        int v0 = dl->VtxBuffer.Size;
+        artFill(dl, banner.empty() ? champArt(artChamp, "uncenteredSplashPath") : banner, ImVec2(a.x + w * 0.45f, a.y), b, (banner.empty() ? 0.55f : 0.9f) * intro(0.2f), 10, 1.7f, 0.4f);
+        for (int i = v0; i < dl->VtxBuffer.Size; i++) { // the art fades in from the left
+            ImDrawVert& v = dl->VtxBuffer[i];
+            ImU32 alpha = (ImU32)((v.col >> IM_COL32_A_SHIFT) * std::clamp((v.pos.x - a.x - w * 0.45f) / (w * 0.55f), 0.f, 1.f));
+            v.col = (v.col & ~IM_COL32_A_MASK) | alpha << IM_COL32_A_SHIFT;
+        }
 
         // avatar with an XP ring
         ImVec2 c = ImGui::GetCursorScreenPos();
@@ -1032,7 +1043,7 @@ static void profileSection() {
         if (D.contains("honor")) chips.push_back({"Honor level", std::to_string((int)num(obj(D, "honor"), "honorLevel"))});
         if (D.contains("owned") && D["owned"].is_array()) {
             int n = 0;
-            for (const json& c2 : D["owned"]) if (!obj(c2, "ownership").contains("owned") || truthy(obj(c2, "ownership"), "owned")) n++;
+            for (const json& c2 : D["owned"]) if (num(c2, "id") < 10000 && (!obj(c2, "ownership").contains("owned") || truthy(obj(c2, "ownership"), "owned"))) n++;
             chips.push_back({"Champions owned", std::to_string((int)std::lround(n * e))});
         }
         const json& wal = obj(D, "wallet");
@@ -1054,6 +1065,10 @@ static void profileSection() {
             dl->AddRect(q, ImVec2(q.x + cw, q.y + 52), U(T().accent, 0.35f), 8);
             dl->AddText(fBold, fBold->LegacySize * 1.15f, ImVec2(q.x + 10, q.y + 6), U(TEXT), chips[i].second.c_str());
             dl->AddText(ImVec2(q.x + 10, q.y + 30), U(MUTED), chips[i].first.c_str());
+        }
+        if (shown.empty()) {
+            ImGui::SetCursorPos(ImVec2(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::CalcTextSize("Change banner").x - ImGui::GetStyle().FramePadding.x * 2, 10));
+            if (ImGui::SmallButton("Change banner")) bannerOpen = true;
         }
     }
     endPanel();
@@ -1653,6 +1668,7 @@ static void masterySection() {
     std::vector<json> ms = D["mastery"].get<std::vector<json>>();
     std::sort(ms.begin(), ms.end(), [](const json& a, const json& b) { return num(a, "championPoints") > num(b, "championPoints"); });
     heading("Champion mastery", std::to_string(ms.size()) + " champions played  ·  click a champion for details");
+    if (shown.empty() && button("Open the champion wall", true)) wallOpen = true;
     float gap = ImGui::GetStyle().ItemSpacing.x;
     int cols = std::max(3, (int)(pageW / 190));
     float cw = (pageW - gap * (cols - 1)) / cols, max = (float)std::max(1.0, num(ms[0], "championPoints"));
@@ -2466,6 +2482,152 @@ static void trophySection() {
     endPanel();
 }
 
+// ---------- weekly challenges: three goals a week, set from your own recent games ----------
+
+struct Challenge { std::string id, text; const char* glyph; double value = 0, goal = 1; bool done() const { return value >= goal; } };
+static std::vector<Challenge> challenges; // empty until there are enough games to set goals from
+static double challengeWeek = 0;          // when their week started, unix ms
+struct AugRec { int n = 0, w = 0; double first = 0; };
+static std::map<int, AugRec> mayhemAugs;  // every augment you've taken in ARAM: Mayhem
+
+static double weekStartMs() { // Monday 5 AM, like the gaming day
+    time_t t = time(nullptr);
+    tm lt;
+    localtime_s(&lt, &t);
+    int back = (lt.tm_wday + 6) % 7;
+    if (!back && lt.tm_hour < 5) back = 7;
+    lt.tm_mday -= back, lt.tm_hour = 5, lt.tm_min = lt.tm_sec = 0, lt.tm_isdst = -1;
+    return mktime(&lt) * 1000.0;
+}
+
+static void buildChallenges() {
+    challenges.clear(), mayhemAugs.clear();
+    double ws = challengeWeek = weekStartMs();
+    std::vector<const Row*> base, week; // the 50 games before this week; this week's, newest first
+    int recentWins = 0, mayhem = 0, newAugs = 0;
+    for (size_t i = season.size(); i-- > 0;) { // oldest first
+        const Row& r = season[i];
+        if (str(r.g, "gameMode") != "KIWI") continue;
+        std::set<int> once;
+        for (int id : augIds(r.st)) {
+            if (!once.insert(id).second) continue;
+            AugRec& a = mayhemAugs[id];
+            if (!a.n++) a.first = r.created, newAugs += r.created >= ws;
+            a.w += r.win;
+        }
+    }
+    for (const Row& r : season) {
+        if (r.created >= ws) { week.push_back(&r); continue; }
+        recentWins += r.win && r.created >= ws - 28 * 86400000.0;
+        if (base.size() < 50) base.push_back(&r), mayhem += str(r.g, "gameMode") == "KIWI";
+    }
+    if (base.size() < 5) return;
+    auto good = [&](double (*f)(const Row&)) { // what you reach in about one game in five
+        std::vector<double> v;
+        for (const Row* r : base) v.push_back(f(*r));
+        std::sort(v.begin(), v.end());
+        return v[v.size() * 4 / 5];
+    };
+    auto best = [&](double (*f)(const Row&)) {
+        double m = 0;
+        for (const Row* r : week) m = std::max(m, f(*r));
+        return m;
+    };
+    int wins = 0, run = 0, streak = 0, baseRun = 0, baseStreak = 0;
+    std::set<int> winChamps;
+    for (size_t i = week.size(); i-- > 0;) {
+        run = week[i]->win ? run + 1 : 0, streak = std::max(streak, run);
+        if (week[i]->win) wins++, winChamps.insert(week[i]->champ);
+    }
+    for (const Row* r : base) baseRun = r->win ? baseRun + 1 : 0, baseStreak = std::max(baseStreak, baseRun);
+    int winGoal = std::clamp((int)std::lround(recentWins / 4.0), 3, 7), variety = std::clamp(winGoal / 2 + 1, 2, 4), inRow = std::clamp(baseStreak, 2, 3);
+    auto n = [](double v) { return fmtInt(v); };
+
+    std::vector<Challenge> volume = {{"wins", "Win " + n(winGoal) + " games", "\U0001F3C6", (double)wins, (double)winGoal},
+                                     {"variety", "Win with " + n(variety) + " different champions", "\U0001F308", (double)winChamps.size(), (double)variety},
+                                     {"streak", "Win " + n(inRow) + " games in a row", "\U0001F525", (double)streak, (double)inRow}};
+    auto dmg = [](const Row& r) { return r.dmg; };
+    auto kills = [](const Row& r) { return (double)r.k; };
+    auto assists = [](const Row& r) { return (double)r.a; };
+    auto kda = [](const Row& r) { return r.mins >= 5 ? r.kda() : 0; };
+    double dg = std::max(5000.0, std::round(good(dmg) / 1000) * 1000), kg = std::max(3.0, good(kills)), ag = std::max(3.0, good(assists)), kd = std::max(2.0, std::round(good(kda) * 2) / 2);
+    char kt[48];
+    snprintf(kt, sizeof kt, "Finish a game with a %.1f KDA", kd);
+    std::vector<Challenge> skill = {{"dmg", "Deal " + n(dg) + " damage to champions in one game", "\U0001F4A5", best(dmg), dg},
+                                    {"kills", "Get " + n(kg) + " kills in one game", "\U0001F3AF", best(kills), kg},
+                                    {"assists", "Get " + n(ag) + " assists in one game", "\u2764", best(assists), ag},
+                                    {"kda", kt, "\U0001F48E", best(kda), kd}};
+    // the same three all week: the pick depends only on the week's date, the goals only on older games
+    int w = (int)(ws / 604800000.0);
+    size_t s = gx::h2(w, 2, 77) % skill.size();
+    challenges = {volume[gx::h2(w, 1, 77) % volume.size()], skill[s]};
+    if (mayhem * 3 >= (int)base.size()) challenges.push_back({"newaugs", "Take 3 augments you've never taken in Mayhem", "\U0001F4D6", (double)newAugs, 3});
+    else challenges.push_back(skill[(s + 1) % skill.size()]);
+}
+
+// Celebrates a challenge the moment it's done. The first time LoL Stats runs with challenges, done ones are just noted.
+static void checkChallenges() {
+    std::string me = str(obj(D, "summoner"), "puuid");
+    if (me.empty() || challenges.empty()) return;
+    const json old = obj(obj(prefs, "challenges"), me.c_str());
+    bool first = old.empty(), sameWeek = num(old, "week") == challengeWeek;
+    json had = sameWeek ? arr(old, "done") : json::array();
+    size_t before = had.size();
+    for (const Challenge& c : challenges) {
+        if (!c.done() || std::find(had.begin(), had.end(), json(c.id)) != had.end()) continue;
+        had.push_back(c.id);
+        if (!first) celebrate("Challenge done:  " + c.text, false);
+    }
+    if (sameWeek && had.size() == before) return;
+    if (!first && had.size() > before && had.size() == challenges.size()) celebrate("All 3 weekly challenges done!", true);
+    if (!prefs["challenges"].is_object()) prefs["challenges"] = json::object();
+    prefs["challenges"][me] = json{{"week", challengeWeek}, {"done", had}};
+    savePrefs();
+}
+
+static void challengeSection() {
+    if (challengeWeek && challengeWeek != weekStartMs()) buildChallenges(); // a new week began while LoL Stats was open
+    double left = challengeWeek + 7 * 86400000.0 - (double)time(nullptr) * 1000;
+    int days = (int)(left / 86400000.0), hours = (int)(left / 3600000.0), done = 0;
+    for (const Challenge& c : challenges) done += c.done();
+    std::string until = days >= 1 ? std::to_string(days) + (days == 1 ? " day left" : " days left") : std::to_string(std::max(hours, 0)) + " hours left";
+    heading("Weekly challenges", challenges.empty() ? "" : std::to_string(done) + " of 3 done  ·  " + until + "  ·  set from your own recent games");
+    float u = ImGui::GetFontSize() / 17.f, gap = ImGui::GetStyle().ItemSpacing.x;
+    if (challenges.empty()) {
+        if (beginPanel("challenges", pageW)) muted("Play a few more games and your first challenges show up here.");
+        endPanel();
+        return;
+    }
+    bool stack = pageW < 900 * u;
+    float w = stack ? pageW : std::floor((pageW - gap * 2) / 3), h = 104 * u;
+    for (size_t i = 0; i < challenges.size(); i++) {
+        const Challenge& c = challenges[i];
+        if (i && !stack) ImGui::SameLine();
+        if (beginPanel(("challenge" + std::to_string(i)).c_str(), w, h, c.done() ? T().accent : ImVec4(0, 0, 0, 0))) {
+            ImDrawList* dl = ImGui::GetWindowDrawList();
+            ImVec2 o = ImGui::GetWindowPos();
+            float frac = std::clamp((float)(c.value / c.goal), 0.f, 1.f), e = intro(0.15f * i, 0.8f);
+            medal(dl, ImVec2(o.x + 52 * u, o.y + h / 2), 30 * u, 2, c.glyph, c.done(), frac * e);
+            float x = 106 * u, tw = w - x - 18 * u;
+            ImGui::SetCursorPos(ImVec2(x, 16 * u));
+            ImGui::PushTextWrapPos(x + tw);
+            ImGui::PushFont(fBold);
+            ImGui::TextUnformatted(c.text.c_str());
+            ImGui::PopFont();
+            ImGui::PopTextWrapPos();
+            ImGui::SetCursorPos(ImVec2(x, h - 40 * u));
+            char p[64];
+            if (c.id == "kda") snprintf(p, sizeof p, "%.1f / %.1f", std::floor(c.value * 10) / 10, c.goal);
+            else snprintf(p, sizeof p, "%s / %s", fmtInt(std::floor(c.value)).c_str(), fmtInt(c.goal).c_str());
+            std::string state = c.done() ? "Done!" : std::string(p) + (c.id == "wins" || c.id == "variety" || c.id == "newaugs" ? "" : "  best this week");
+            textCol(c.done() ? T().accent : MUTED, state);
+            ImGui::SetCursorPos(ImVec2(x, h - 16 * u));
+            bar(frac * e, tw, 5 * u, T().accent);
+        }
+        endPanel();
+    }
+}
+
 // ---------- when you win: win rate by time of day, weekday, and place in a session ----------
 
 struct Tilt { const char* label; const char* say; int n = 0, w = 0; };
@@ -3193,12 +3355,35 @@ static std::string recapText() {
 // Once a week (the first time the window runs on a Monday or later), post the last 7 days to Discord.
 static std::shared_ptr<Pending> discordReq;
 static std::string discordMsg;
+static std::string base64(const std::string& in) {
+    static const char* A = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    std::string out;
+    out.reserve(in.size() * 4 / 3 + 4);
+    for (size_t i = 0; i < in.size(); i += 3) {
+        unsigned n = (unsigned char)in[i] << 16 | (i + 1 < in.size() ? (unsigned char)in[i + 1] << 8 : 0) | (i + 2 < in.size() ? (unsigned char)in[i + 2] : 0);
+        out += A[n >> 18 & 63], out += A[n >> 12 & 63], out += i + 1 < in.size() ? A[n >> 6 & 63] : '=', out += i + 2 < in.size() ? A[n & 63] : '=';
+    }
+    return out;
+}
+// Posts this week's recap as a picture with one line of text; if the picture can't be made, the whole recap as text.
+static void postRecap() {
+    std::string text = recapText();
+    if (text.empty()) { discordMsg = "No games in the last 7 days to post."; return; }
+    discordMsg = "Making the picture...";
+    g_card = {900, 480, [](ImVec2 o) { drawRecapCard(o, 900, 480); }, [text](const std::string& png) {
+        if (testCopy) { // testing: keep the picture, post nothing
+            std::ofstream(std::string(getenv("LOLSTATS_SHOT")) + ".card.png", std::ios::binary) << png;
+            return;
+        }
+        discordReq = postJson("/api/discord", json{{"text", png.empty() ? text : text.substr(0, text.find('\n'))}, {"image", base64(png)}});
+    }};
+}
 static void discordWeekly() {
     if (discordReq && discordReq->ready()) {
         discordMsg = discordReq->resp.status == 200 ? "Posted the weekly recap to Discord." : "Discord: " + str(discordReq->resp.data(), "error", "couldn't post");
         discordReq.reset();
     }
-    if (discordReq || !settings.is_object() || !truthy(settings, "discordRecap") || str(settings, "discordWebhook").empty() || !staticLoaded || D.is_null()) return;
+    if (discordReq || g_card.draw || !settings.is_object() || !truthy(settings, "discordRecap") || str(settings, "discordWebhook").empty() || !staticLoaded || D.is_null()) return;
     time_t now = time(nullptr);
     tm lt;
     localtime_s(&lt, &now);
@@ -3206,8 +3391,7 @@ static void discordWeekly() {
     if (!prefs.contains("discordWeek")) { prefs["discordWeek"] = week, savePrefs(); return; } // first time on: start counting from now
     if ((long long)num(prefs, "discordWeek") >= week) return;
     prefs["discordWeek"] = week, savePrefs(); // once per week, even if the post fails (the message says why)
-    std::string text = recapText();
-    if (!text.empty()) discordReq = postJson("/api/discord", json{{"text", text}});
+    if (!recapText().empty()) postRecap();
 }
 
 static int shareKind = 0; // 0 = season card, 1 = weekly recap
@@ -3851,6 +4035,7 @@ static void augmentSection() {
         }
     } else if (metPlayers > 0) sub += "  ·  reading the games of " + std::to_string(metPlayers) + " players you've met...";
     heading("Augments", sub);
+    if (button("Open the augment book", true)) bookOpen = true;
     float gap = ImGui::GetStyle().ItemSpacing.x, lw = pageW * 0.5f - gap / 2;
 
     std::vector<std::pair<int, A>> list(one.begin(), one.end());
@@ -4063,6 +4248,291 @@ static void augmentPage() {
     if (!keep) { if (openAug == id) openAug = 0; ImGui::CloseCurrentPopup(); }
 }
 
+// ---------- collections: the augment book, the champion wall and the banner picker ----------
+
+static bool beginGallery(const char* id, bool& open, const std::string& title, const std::string& sub) {
+    ImGui::OpenPopup(id);
+    ImVec2 ds = ImGui::GetIO().DisplaySize;
+    ImGui::SetNextWindowSize(ImVec2(std::min(1320.f, ds.x - 40), ds.y - 50), ImGuiCond_Always);
+    ImGui::SetNextWindowPos(ImVec2(ds.x / 2, ds.y / 2), ImGuiCond_Always, ImVec2(0.5f, 0.5f));
+    ImGui::PushStyleColor(ImGuiCol_PopupBg, U(T().bottom, 0.985f));
+    if (!ImGui::BeginPopupModal(id, nullptr, ImGuiWindowFlags_NoTitleBar | ImGuiWindowFlags_NoResize)) { ImGui::PopStyleColor(); return false; }
+    ImVec2 at = ImGui::GetCursorPos();
+    ImGui::SetCursorPosX(ImGui::GetWindowWidth() - ImGui::GetStyle().WindowPadding.x - ImGui::CalcTextSize(" X ").x - ImGui::GetStyle().FramePadding.x * 2);
+    if (ImGui::Button(" X ") || ImGui::IsKeyPressed(ImGuiKey_Escape)) open = false;
+    ImGui::SetCursorPos(at);
+    heading(title.c_str());
+    muted("%s", sub.c_str());
+    return true;
+}
+static void endGallery(bool open) {
+    if (!open) ImGui::CloseCurrentPopup();
+    ImGui::EndPopup();
+    ImGui::PopStyleColor();
+}
+
+// Text centred on cx, on two lines if it's too long for one, shrunk if even that isn't enough.
+static void centred(ImDrawList* dl, ImFont* f, float fs, float cx, float y, float maxW, ImVec4 c, const std::string& s) {
+    std::vector<std::string> lines = {s};
+    auto width = [&](const std::string& x) { return f->CalcTextSizeA(fs, FLT_MAX, 0, x.c_str()).x; };
+    if (width(s) > maxW) {
+        size_t cut = std::string::npos;
+        for (size_t i = s.find(' '); i != std::string::npos; i = s.find(' ', i + 1))
+            if (cut == std::string::npos || std::abs((int)i * 2 - (int)s.size()) < std::abs((int)cut * 2 - (int)s.size())) cut = i;
+        if (cut != std::string::npos) lines = {s.substr(0, cut), s.substr(cut + 1)};
+    }
+    for (const std::string& l : lines) {
+        float w = width(l), k = std::min(1.f, maxW / std::max(w, 1.f));
+        dl->AddText(f, fs * k, ImVec2(cx - w * k / 2, y), U(c), l.c_str());
+        y += fs * 1.08f;
+    }
+}
+
+// Lays out equal cards in a scrolling area and calls draw(index, top left) for the ones on screen only,
+// so a long wall never loads hundreds of pictures at once. Returns the clicked card, or -1.
+static int cardGrid(const char* id, int count, float want, float ratio, const std::function<void(int, ImDrawList*, ImVec2, ImVec2, bool)>& draw) {
+    int clicked = -1;
+    ImGui::BeginChild(id, ImVec2(0, 0), 0, 0);
+    float gap = 12 * ImGui::GetFontSize() / 17, w = ImGui::GetContentRegionAvail().x - 6;
+    int cols = std::max(2, (int)((w + gap) / (want + gap)));
+    float cw = std::floor((w - gap * (cols - 1)) / cols), ch = std::floor(cw * ratio);
+    ImVec2 o = ImGui::GetCursorPos();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    for (int i = 0; i < count; i++) {
+        ImGui::SetCursorPos(ImVec2(o.x + (i % cols) * (cw + gap), o.y + 4 + (i / cols) * (ch + gap)));
+        if (!ImGui::IsRectVisible(ImVec2(cw, ch))) continue;
+        ImGui::PushID(i);
+        if (ImGui::InvisibleButton("card", ImVec2(cw, ch))) clicked = i;
+        bool hov = ImGui::IsItemHovered();
+        if (hov) ImGui::SetMouseCursor(ImGuiMouseCursor_Hand);
+        ImVec2 a = ImGui::GetItemRectMin(), b = ImGui::GetItemRectMax();
+        if (hov && !reduceMotion()) a.y -= 3, b.y -= 3;
+        draw(i, dl, a, b, hov);
+        ImGui::PopID();
+    }
+    ImGui::SetCursorPos(ImVec2(o.x, o.y + 4 + (count + cols - 1) / cols * (ch + gap)));
+    ImGui::Dummy(ImVec2(1, 1));
+    ImGui::EndChild();
+    return clicked;
+}
+
+// Mayhem's augments are numbered 1000 to 3999. shortcut: Riot's list doesn't say which are in the current patch, so
+// a few may be retired; if that bothers people, count only ones somebody you've met has taken.
+static std::vector<int> bookIds(const std::string& rarity) {
+    std::vector<int> ids;
+    for (auto& [id, a] : augs)
+        if (((id >= 1000 && id < 4000) || mayhemAugs.count(id)) && a.rarity != "kEventChoice" && (rarity.empty() || a.rarity == rarity)) ids.push_back(id);
+    return ids;
+}
+static int bookTaken(const std::vector<int>& ids) {
+    int n = 0;
+    for (int id : ids) n += (int)mayhemAugs.count(id);
+    return n;
+}
+
+static void augmentBook() {
+    if (!bookOpen || openAug) return; // an augment's own page opens on top; the book comes back after it
+    static const char *RN[] = {"All", "Prismatic", "Gold", "Silver"}, *RK[] = {"", "kPrismatic", "kGold", "kSilver"};
+    static int tier = 0, show = 0;
+    if (const char* v = getenv("LOLSTATS_SHOT_VIEW"); v && !strcmp(v, "bookmissing")) show = 2;
+    std::vector<int> all = bookIds("");
+    int have = bookTaken(all);
+    if (beginGallery("book", bookOpen, "Augment book", std::to_string(have) + " of " + std::to_string(all.size()) + " Mayhem augments taken in your saved games. Click one for its page.")) {
+        bar((float)have / std::max<size_t>(all.size(), 1), ImGui::GetContentRegionAvail().x, 7, T().accent);
+        ImGui::Spacing();
+        for (int i = 0; i < 4; i++) {
+            std::vector<int> ids = bookIds(RK[i]);
+            if (i) ImGui::SameLine();
+            if (button((std::string(RN[i]) + "  " + std::to_string(bookTaken(ids)) + "/" + std::to_string(ids.size()) + "##tier").c_str(), tier == i)) tier = i;
+        }
+        static const char* SN[] = {"Everything", "Taken", "Not yet"};
+        for (int i = 0; i < 3; i++) {
+            ImGui::SameLine(0, i ? -1 : 28);
+            if (button(SN[i], show == i)) show = i;
+        }
+        std::vector<int> ids;
+        for (int id : bookIds(RK[tier])) if (!show || (show == 1) == (mayhemAugs.count(id) > 0)) ids.push_back(id);
+        std::sort(ids.begin(), ids.end(), [](int a, int b) { // taken first, most games first; the rest by rarity and name
+            auto x = mayhemAugs.find(a), y = mayhemAugs.find(b);
+            int n = x == mayhemAugs.end() ? 0 : x->second.n, m = y == mayhemAugs.end() ? 0 : y->second.n;
+            if (n != m) return n > m;
+            auto rank = [](const std::string& r) { return r == "kPrismatic" ? 0 : r == "kGold" ? 1 : 2; };
+            int p = rank(augs[a].rarity), q = rank(augs[b].rarity);
+            return p != q ? p < q : std::tie(augs[a].name, a) < std::tie(augs[b].name, b);
+        });
+        if (!staticLoaded) muted("Loading the augments...");
+        else if (ids.empty()) muted(show == 2 ? "You've taken every one of these. Wow." : "None here yet.");
+        float u = ImGui::GetFontSize() / 17.f;
+        int hit = cardGrid("cards", (int)ids.size(), 148 * u, 1.26f, [&](int i, ImDrawList* dl, ImVec2 a, ImVec2 b, bool hov) {
+            const Asset& x = augs[ids[i]];
+            auto it = mayhemAugs.find(ids[i]);
+            bool got = it != mayhemAugs.end();
+            ImVec4 c = rarityColor(x.rarity);
+            float w = b.x - a.x, h = b.y - a.y, cx = (a.x + b.x) / 2, R = w * 0.29f;
+            ImVec2 m(cx, a.y + h * 0.37f);
+            dl->AddRectFilled(a, b, U(rgb(0x0a0f1a), 0.95f), 12);
+            if (got) {
+                int v0 = dl->VtxBuffer.Size;
+                dl->AddRectFilled(a, b, IM_COL32_WHITE, 12);
+                ImGui::ShadeVertsLinearColorGradientKeepAlpha(dl, v0, dl->VtxBuffer.Size, a, ImVec2(a.x, b.y), U(ImVec4(c.x * 0.42f, c.y * 0.42f, c.z * 0.42f, 1)), U(rgb(0x0c1220)));
+                for (int k = 7; k >= 1; k--) dl->AddCircleFilled(m, R * (0.95f + k * 0.075f), U(c, hov ? 0.07f : 0.045f), 48);
+            }
+            if (ImTextureID t = image(x.big)) dl->AddImageRounded(t, ImVec2(m.x - R, m.y - R), ImVec2(m.x + R, m.y + R), ImVec2(0, 0), ImVec2(1, 1), got ? IM_COL32_WHITE : IM_COL32(120, 140, 175, 62), R);
+            dl->AddCircle(m, R, U(c, got ? 1 : 0.22f), 64, got ? 2.5f : 1.2f);
+            if (got && x.rarity == "kPrismatic" && !reduceMotion()) { // light running round the ring
+                float s = (float)now() * 0.9f + i * 0.7f;
+                dl->PathArcTo(m, R, s, s + 0.9f, 20), dl->PathStroke(IM_COL32(255, 255, 255, 190), 0, 2.5f);
+            }
+            centred(dl, fBold, 16 * u, cx, a.y + h * 0.685f, w - 14 * u, got ? TEXT : ImVec4(MUTED.x, MUTED.y, MUTED.z, 0.75f), x.name.empty() ? "Augment " + std::to_string(ids[i]) : x.name);
+            if (got) {
+                const AugRec& r = it->second;
+                centred(dl, fBody, 14.5f * u, cx, b.y - 23 * u, w - 10 * u, r.w * 2 >= r.n ? WIN : LOSS, std::to_string(r.n) + (r.n == 1 ? " game  " : " games  ") + std::to_string(pct(r.w, r.n)) + "%");
+                if (r.first >= challengeWeek) { // first taken this week
+                    dl->AddRectFilled(ImVec2(a.x + 8, a.y + 8), ImVec2(a.x + 8 + 42 * u, a.y + 8 + 19 * u), U(T().accent), 6);
+                    dl->AddText(fBold, 13 * u, ImVec2(a.x + 8 + 7 * u, a.y + 8 + 1.5f * u), U(T().bottom), "NEW");
+                }
+            }
+            dl->AddRect(a, b, U(c, hov ? 0.95f : got ? 0.5f : 0.13f), 12, 0, hov ? 2.f : 1.f);
+        });
+        if (hit >= 0) openAug = ids[hit];
+        endGallery(bookOpen);
+    }
+}
+
+// ---------- skins: names, art and ownership, read when a gallery first needs them ----------
+
+struct Skin { int id = 0; std::string name, tile, splash, rarity; bool base = false, owned = false; int champ() const { return id / 1000; } };
+static std::vector<Skin> skins;
+static bool skinsLive = false; // ownership is known (League was open)
+static void loadSkins() {
+    static std::shared_ptr<Pending> req;
+    static double retry = 0;
+    if (req && req->ready()) {
+        json j = req->resp.status == 200 ? req->resp.data() : json();
+        if (!arr(j, "skins").empty()) {
+            skins.clear();
+            for (const json& s : arr(j, "skins")) skins.push_back({(int)num(s, "id"), str(s, "name"), str(s, "tile"), str(s, "splash"), str(s, "rarity"), truthy(s, "base"), truthy(s, "owned")});
+            skinsLive = truthy(j, "live");
+        }
+        req.reset(), retry = now() + (skins.empty() ? 10 : 60);
+    }
+    if (!req && (skins.empty() || !skinsLive) && now() >= retry) req = fetch("/api/skins");
+}
+static bool ownsChampion(int id) {
+    static const json* from = nullptr; // D's list, indexed again only when D changes
+    static std::string tag;
+    static std::set<int> own;
+    const json& list = arr(D, "owned");
+    if (from != &list || tag != lastTag) {
+        from = &list, tag = lastTag, own.clear();
+        for (const json& c : list) if (!obj(c, "ownership").contains("owned") || truthy(obj(c, "ownership"), "owned")) own.insert((int)num(c, "id"));
+    }
+    return own.count(id) > 0;
+}
+
+static void championWall() {
+    if (!wallOpen || !openMastery.is_null()) return;
+    loadSkins();
+    static int order = 0, show = 0;
+    struct C { int id = 0, n = 0, w = 0; const json* m = nullptr; double pts = 0; bool own = false; };
+    std::map<int, C> by;
+    for (auto& [id, _] : champs) if (id > 0 && id < 10000) by[id].id = id, by[id].own = ownsChampion(id); // higher ids are special-mode copies
+    for (const json& m : arr(D, "mastery")) if (auto it = by.find((int)num(m, "championId")); it != by.end()) it->second.m = &m, it->second.pts = num(m, "championPoints");
+    for (const Row& r : season) if (auto it = by.find(r.champ); it != by.end()) it->second.n++, it->second.w += r.win;
+    int own = 0, played = 0;
+    for (auto& [_, c] : by) own += c.own, played += c.n > 0;
+    if (beginGallery("wall", wallOpen, "Champion wall", std::to_string(own) + " of " + std::to_string(by.size()) + " champions owned  ·  " + std::to_string(played) + " played in your saved games. Click one for its page.")) {
+        static const char *ON[] = {"Mastery", "Most played", "A to Z"}, *SN[] = {"All", "Owned", "Not owned", "Never played"};
+        for (int i = 0; i < 3; i++) { if (i) ImGui::SameLine(); if (button(ON[i], order == i)) order = i; }
+        for (int i = 0; i < 4; i++) { ImGui::SameLine(0, i ? -1 : 28); if (button(SN[i], show == i)) show = i; }
+        std::unordered_map<int, const Skin*> art;
+        for (const Skin& s : skins) if (s.base) art[s.champ()] = &s;
+        std::vector<C> list;
+        for (auto& [_, c] : by) if (!show || (show == 1 && c.own) || (show == 2 && !c.own) || (show == 3 && !c.n)) list.push_back(c);
+        std::sort(list.begin(), list.end(), [](const C& a, const C& b) {
+            if (order == 0 && a.pts != b.pts) return a.pts > b.pts;
+            if (order == 1 && a.n != b.n) return a.n > b.n;
+            return champName(a.id) < champName(b.id);
+        });
+        if (list.empty()) muted(show == 2 ? "You own every champion." : "None here.");
+        float u = ImGui::GetFontSize() / 17.f;
+        int hit = cardGrid("cards", (int)list.size(), 158 * u, 1.16f, [&](int i, ImDrawList* dl, ImVec2 a, ImVec2 b, bool hov) {
+            const C& c = list[i];
+            float w = b.x - a.x, h = b.y - a.y;
+            int lvl = c.m ? (int)num(*c.m, "championLevel") : 0;
+            ImVec4 rim = lvl >= 10 ? METAL[3][1] : lvl >= 7 ? METAL[2][1] : lvl >= 4 ? METAL[1][1] : METAL[0][1]; // prismatic, gold, silver, bronze by mastery
+            dl->AddRectFilled(a, b, U(rgb(0x0a0f1a)), 12);
+            auto it = art.find(c.id);
+            if (ImTextureID t = it == art.end() ? 0 : image(it->second->tile)) {
+                float cut = (1 - w / h) / 2;
+                dl->AddImageRounded(t, a, b, ImVec2(cut, 0), ImVec2(1 - cut, 1), c.own ? IM_COL32_WHITE : IM_COL32(85, 105, 145, 110), 12);
+            }
+            ImVec2 f(a.x, a.y + h * 0.5f);
+            dl->AddRectFilledMultiColor(f, ImVec2(b.x, b.y - 12), U(T().bottom, 0), U(T().bottom, 0), U(T().bottom, 0.82f), U(T().bottom, 0.82f));
+            dl->AddRectFilled(ImVec2(a.x, b.y - 12), b, U(T().bottom, 0.82f), 12, ImDrawFlags_RoundCornersBottom);
+            centred(dl, fBold, 17 * u, (a.x + b.x) / 2, b.y - 47 * u, w - 12 * u, c.own ? TEXT : MUTED, champName(c.id));
+            std::string sub = c.n ? std::to_string(c.n) + (c.n == 1 ? " game  " : " games  ") + std::to_string(pct(c.w, c.n)) + "%" : c.own ? "Not played yet" : "Not owned";
+            centred(dl, fBody, 14.5f * u, (a.x + b.x) / 2, b.y - 25 * u, w - 10 * u, !c.n ? MUTED : c.w * 2 >= c.n ? WIN : LOSS, sub);
+            if (lvl) {
+                std::string l = "M" + std::to_string(lvl);
+                float tw = fBold->CalcTextSizeA(15 * u, FLT_MAX, 0, l.c_str()).x;
+                dl->AddRectFilled(ImVec2(a.x + 8, a.y + 8), ImVec2(a.x + 22 + tw, a.y + 9 + 21 * u), U(T().bottom, 0.85f), 7);
+                dl->AddRect(ImVec2(a.x + 8, a.y + 8), ImVec2(a.x + 22 + tw, a.y + 9 + 21 * u), U(rim), 7);
+                dl->AddText(fBold, 15 * u, ImVec2(a.x + 15, a.y + 8 + 1.5f * u), U(METAL[lvl >= 10 ? 3 : lvl >= 7 ? 2 : lvl >= 4 ? 1 : 0][0]), l.c_str());
+            }
+            dl->AddRect(a, b, U(lvl ? rim : MUTED, hov ? 1 : lvl ? 0.6f : 0.15f), 12, 0, hov ? 2.5f : 1.3f);
+        });
+        if (hit >= 0) openMastery = list[hit].m ? *list[hit].m : json{{"championId", list[hit].id}};
+        endGallery(wallOpen);
+    }
+}
+
+// The banner behind your profile: {"id", "splash"} in prefs["banner"][your puuid], or nothing for the automatic one.
+static const json& myBanner() { return obj(obj(prefs, "banner"), str(obj(D, "summoner"), "puuid").c_str()); }
+static void bannerPicker() {
+    if (!bannerOpen) return;
+    loadSkins();
+    static char find[48] = "";
+    std::string me = str(obj(D, "summoner"), "puuid");
+    int cur = (int)num(myBanner(), "id");
+    if (beginGallery("banner", bannerOpen, "Your banner", skinsLive ? "Pick any skin you own as the background of your profile." : "League is closed, so only your champions' classic art is listed. Open League to see your skins.")) {
+        auto set = [&](const Skin* s) {
+            if (!prefs["banner"].is_object()) prefs["banner"] = json::object();
+            if (s) prefs["banner"][me] = json{{"id", s->id}, {"splash", s->splash}};
+            else prefs["banner"].erase(me);
+            savePrefs();
+            bannerOpen = false;
+        };
+        if (button("Automatic (your most played)", !cur)) set(nullptr);
+        ImGui::SameLine();
+        ImGui::SetNextItemWidth(260);
+        ImGui::InputTextWithHint("##find", "Find a skin or champion", find, sizeof find);
+        auto lower = [](std::string s) { for (char& ch : s) ch = (char)tolower((unsigned char)ch); return s; };
+        std::string want = lower(find);
+        std::vector<const Skin*> list;
+        for (const Skin& s : skins)
+            if ((s.base ? ownsChampion(s.champ()) : s.owned) && (want.empty() || lower(s.name + " " + champName(s.champ())).find(want) != std::string::npos)) list.push_back(&s);
+        std::stable_sort(list.begin(), list.end(), [](const Skin* a, const Skin* b) { return a->base < b->base; }); // skins first, classic art after
+        if (skins.empty()) muted("Loading the skins...");
+        else if (list.empty()) muted("Nothing matches.");
+        float u = ImGui::GetFontSize() / 17.f;
+        int hit = cardGrid("cards", (int)list.size(), 196 * u, 0.8f, [&](int i, ImDrawList* dl, ImVec2 a, ImVec2 b, bool hov) {
+            const Skin& s = *list[i];
+            bool on = s.id == cur;
+            dl->AddRectFilled(a, b, U(rgb(0x0a0f1a)), 12);
+            if (ImTextureID t = image(s.tile)) dl->AddImageRounded(t, a, b, ImVec2(0, 0.04f), ImVec2(1, 0.84f), IM_COL32_WHITE, 12);
+            dl->AddRectFilledMultiColor(ImVec2(a.x, b.y - 60 * u), ImVec2(b.x, b.y - 12), U(T().bottom, 0), U(T().bottom, 0), U(T().bottom, 0.85f), U(T().bottom, 0.85f));
+            dl->AddRectFilled(ImVec2(a.x, b.y - 12), b, U(T().bottom, 0.85f), 12, ImDrawFlags_RoundCornersBottom);
+            ImVec2 ts = fBold->CalcTextSizeA(16 * u, FLT_MAX, 0, s.name.c_str());
+            float k = std::min(1.f, (b.x - a.x - 16) / std::max(ts.x, 1.f));
+            dl->AddText(fBold, 16 * u * k, ImVec2((a.x + b.x - ts.x * k) / 2, b.y - 27 * u), U(TEXT), s.name.c_str());
+            dl->AddRect(a, b, U(T().accent, on || hov ? 1 : 0.25f), 12, 0, on ? 3.f : hov ? 2.f : 1.f);
+        });
+        if (hit >= 0) set(list[hit]);
+        endGallery(bannerOpen);
+    }
+}
+
 // ---------- duo partners ----------
 
 // Champion pool: your strongest and toughest champions (3+ saved games; ARAM spreads games thin), against your overall win rate.
@@ -4270,12 +4740,8 @@ static void settingsWindow() {
                           h.rfind("https://ptb.discord.com/api/webhooks/", 0) == 0 || h.rfind("https://canary.discord.com/api/webhooks/", 0) == 0;
             if (!h.empty() && !okHook) textCol(LOSS, "That isn't a Discord webhook address.");
             else muted("Only you see this address. Posts go to the channel you picked for the webhook.");
-            ImGui::BeginDisabled(!okHook || !truthy(settings, "discordRecap") || discordReq != nullptr);
-            if (ImGui::SmallButton("Post this week's recap now")) {
-                std::string text = recapText();
-                if (text.empty()) discordMsg = "No games in the last 7 days to post.";
-                else discordReq = postJson("/api/discord", json{{"text", text}});
-            }
+            ImGui::BeginDisabled(!okHook || !truthy(settings, "discordRecap") || discordReq != nullptr || g_card.draw);
+            if (ImGui::SmallButton("Post this week's recap now")) postRecap();
             ImGui::EndDisabled();
             if (!discordMsg.empty()) { ImGui::SameLine(); muted("%s", discordMsg.c_str()); }
             endTab();
@@ -4487,7 +4953,7 @@ void dashboardFrame() {
         if (!strncmp(v, "scroll:", 7)) ImGui::SetScrollY((float)atof(v + 7));
         if (!strcmp(v, "game") && !rows.empty()) openGames[rows[0].gameId] = true, ImGui::SetScrollY(1060);
         if (!strcmp(v, "champ") && D.contains("mastery") && !D["mastery"].empty() && openMastery.is_null()) openMastery = D["mastery"][0];
-        if (!strcmp(v, "settings")) settingsOpen = true;
+        if ((!strcmp(v, "settings") || !strcmp(v, "cardsettings"))) settingsOpen = true;
         if (!strcmp(v, "report") && !rows.empty() && !reportGame) reportGame = rows[0].gameId;
         if ((!strcmp(v, "share") || !strcmp(v, "sharesave")) && !D.is_null() && !g_capture.done) shareOpen = true;
         if (!strcmp(v, "recap") && !D.is_null()) shareOpen = true, shareKind = 1;
@@ -4498,6 +4964,16 @@ void dashboardFrame() {
         static bool told = false;
         if (!strncmp(v, "story:", 6) && !season.empty() && staticLoaded && !told) told = true, openStory();
         if (!strcmp(v, "trophy") && !told && !D.is_null() && now() - renderAt > 6) told = true, celebrate("Trophy unlocked:  Untouchable", true);
+        static int gallery = 0; // testing: open a gallery once
+        if (!D.is_null() && staticLoaded && !gallery++) {
+            if (!strncmp(v, "book", 4)) bookOpen = true;
+            if (!strcmp(v, "wall")) wallOpen = true;
+            if (!strcmp(v, "banner")) bannerOpen = true;
+            if (!strcmp(v, "mybanner")) prefs["banner"][str(obj(D, "summoner"), "puuid")] = json{{"id", 222037}, {"splash", "/lol-game-data/assets/ASSETS/Characters/Jinx/Skins/Skin37/Images/jinx_splash_uncentered_37.jpg"}};
+        }
+        static bool carded = false;
+        if (!strncmp(v, "card", 4) && !carded && staticLoaded && !recapText().empty()) carded = true, postRecap();
+        if (D.is_null() || !staticLoaded) gallery = 0;
         if (!strcmp(v, "goals")) goalsEdit = true;
         static bool party = false; // testing: show a celebration
         if (!party && !D.is_null() && (!strcmp(v, "celebrate") || !strcmp(v, "penta")) && now() - renderAt > atof(getenv("LOLSTATS_SHOT_SECONDS") ? getenv("LOLSTATS_SHOT_SECONDS") : "13") - 1.6) party = true, !strcmp(v, "penta") ? celebrate("PENTAKILL", true) : celebrate("Rank up!  Gold II", false);
@@ -4543,6 +5019,10 @@ void dashboardFrame() {
             compareSection();
         }
         ImGui::Spacing();
+        if (shown.empty()) {
+            challengeSection();
+            ImGui::Spacing();
+        }
         rankedSection();
         ImGui::Spacing();
         formSection();
@@ -4568,6 +5048,9 @@ void dashboardFrame() {
     }
     if (indent > 0) ImGui::Unindent(indent);
     ImGui::EndChild();
+    augmentBook(); // before the pages they open, so one Escape doesn't close both
+    championWall();
+    bannerPicker();
     championPage();
     augmentPage();
     reportCardWindow();
